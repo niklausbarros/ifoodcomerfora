@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import {
   Users,
+  User,
   Minus,
   Plus,
   Link2,
@@ -14,7 +15,11 @@ import type {
   OrderItem,
   Reservation,
 } from '../types/journey.ts';
-import { getGuestInitials, MAX_GUESTS_PER_TABLE } from '../utils/metrics.ts';
+import {
+  getGuestDisplayLabel,
+  getGuestInitials,
+  MAX_GUESTS_PER_TABLE,
+} from '../utils/metrics.ts';
 import { buildTableInviteLink } from '../utils/tableInvite.ts';
 
 interface TableInvitePanelProps {
@@ -22,7 +27,7 @@ interface TableInvitePanelProps {
   orderItems: OrderItem[];
   onAddGuest: () => void;
   onRemoveGuest: () => boolean;
-  onUpdateGuestName: (guestId: string, name: string) => void;
+  onUpdateGuestName: (guestId: string, name: string, immediate?: boolean) => void;
   onToggleGuestRestriction: (guestId: string, restriction: DietaryRestriction) => void;
   onOpenAsGuest: () => void;
   title?: string;
@@ -141,6 +146,9 @@ export function TableInvitePanel({
       >
         {tableGuests.map((guest, index) => {
           const isExpanded = expandedGuestId === guest.id;
+          const hasName = guest.name.trim().length > 0;
+          const initials = getGuestInitials(guest.name);
+          const accessibleLabel = getGuestDisplayLabel(guest, index);
           return (
             <li
               key={guest.id}
@@ -156,13 +164,20 @@ export function TableInvitePanel({
                       : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#F4F4F5]'
                   }`}
                 >
-                  {getGuestInitials(guest.name)}
+                  {hasName ? (
+                    initials
+                  ) : (
+                    <User
+                      data-testid={`guest-avatar-empty-${guest.id}`}
+                      className="w-4 h-4 text-[#6B7280] dark:text-[#A1A1AA]"
+                    />
+                  )}
                 </span>
 
                 {guest.isHost ? (
                   <div className="flex-1 min-w-0">
                     <p className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                      {guest.name}{' '}
+                      {accessibleLabel}{' '}
                       <span className="text-[11px] font-normal text-[#6B7280] dark:text-[#A1A1AA]">
                         (titular)
                       </span>
@@ -180,12 +195,18 @@ export function TableInvitePanel({
                     </label>
                     <input
                       id={`guest-name-${guest.id}`}
+                      data-testid={`guest-name-input-${guest.id}`}
                       type="text"
                       value={guest.name}
                       maxLength={24}
                       onChange={(e) => onUpdateGuestName(guest.id, e.target.value)}
-                      placeholder={`Convidado ${index}`}
-                      className="w-full h-8 px-2 rounded-lg border border-transparent hover:border-[#E8E6E1] dark:hover:border-[#27272A] focus:border-[#EA1D2C] bg-transparent text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] focus:outline-none transition-colors"
+                      onBlur={(e) => onUpdateGuestName(guest.id, e.target.value, true)}
+                      placeholder="Nome do convidado..."
+                      className={`w-full h-8 px-2 rounded-lg border bg-transparent text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] placeholder:font-normal placeholder:text-[#9CA3AF] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#EA1D2C] transition-colors ${
+                        hasName
+                          ? 'border-transparent hover:border-[#E8E6E1] dark:hover:border-[#27272A]'
+                          : 'border-[#E8E6E1] dark:border-[#27272A]'
+                      }`}
                     />
                     {guest.restrictions.length > 0 && (
                       <p className="text-[11px] text-emerald-700 dark:text-emerald-400 px-2 truncate">
@@ -204,7 +225,7 @@ export function TableInvitePanel({
                       )
                     }
                     aria-expanded={isExpanded}
-                    aria-label={`Restrições alimentares de ${guest.name}`}
+                    aria-label={`Restrições alimentares de ${accessibleLabel}`}
                     data-testid={`guest-restriction-toggle-${guest.id}`}
                     className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                       isExpanded || guest.restrictions.length > 0
@@ -226,7 +247,7 @@ export function TableInvitePanel({
                 <div
                   className="flex flex-wrap gap-1.5 pt-1.5 border-t border-[#E8E6E1] dark:border-[#27272A]"
                   role="group"
-                  aria-label={`Escolher restrições de ${guest.name}`}
+                  aria-label={`Escolher restrições de ${accessibleLabel}`}
                 >
                   {DIETARY_RESTRICTIONS.map((restriction) => {
                     const active = guest.restrictions.includes(restriction);

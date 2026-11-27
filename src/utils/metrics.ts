@@ -13,19 +13,30 @@ import type {
   TableSplitSummary,
 } from '../types/journey.ts';
 
-const DEFAULT_FRIEND_NAMES = [
-  'Ana',
-  'Bruno',
-  'Carla',
-  'Diego',
-  'Fernanda',
-  'Lucas',
-  'Marina',
-  'Pedro',
-  'Sofia',
-];
-
 export const MAX_GUESTS_PER_TABLE = 10;
+
+export function getGuestDisplayLabel(
+  guest: Pick<TableGuest, 'name' | 'isHost'>,
+  index: number
+): string {
+  const clean = guest.name.trim();
+  if (clean) return clean;
+  if (guest.isHost || index === 0) return 'Você';
+  return `Convidado ${index + 1}`;
+}
+
+export function getGuestDisplayLabelById(
+  tableGuests: TableGuest[],
+  guestId: string,
+  fallbackName?: string
+): string {
+  const idx = tableGuests.findIndex((g) => g.id === guestId);
+  if (idx >= 0) {
+    return getGuestDisplayLabel(tableGuests[idx], idx);
+  }
+  const cleanFallback = fallbackName?.trim();
+  return cleanFallback || 'Você';
+}
 
 export function buildInitialTableGuests(
   guestCount: number,
@@ -44,7 +55,7 @@ export function buildInitialTableGuests(
 
   const usedNames = new Set<string>(['você', 'voce']);
 
-  // 1. Fill seats first with real companions extracted from the user's search
+  // 1. Fill seats first with real companions explicitly extracted from the user's search
   for (const companion of extractedCompanions) {
     if (list.length >= safeCount) break;
     const cleanName = companion.name.trim();
@@ -61,16 +72,11 @@ export function buildInitialTableGuests(
     });
   }
 
-  // 2. Complete any extra seats with non-colliding default/generic names
+  // 2. Leave any remaining seats blank (no hardcoded fictional names)
   while (list.length < safeCount) {
-    const nextSuggested =
-      DEFAULT_FRIEND_NAMES.find(
-        (n) => !usedNames.has(n.toLocaleLowerCase('pt-BR'))
-      ) ?? `Convidado ${list.length + 1}`;
-    usedNames.add(nextSuggested.toLocaleLowerCase('pt-BR'));
     list.push({
       id: `guest-${list.length + 1}`,
-      name: nextSuggested,
+      name: '',
       isHost: false,
       restrictions: [],
     });
@@ -81,10 +87,6 @@ export function buildInitialTableGuests(
 
 export function addTableGuest(tableGuests: TableGuest[]): TableGuest[] {
   if (tableGuests.length >= MAX_GUESTS_PER_TABLE) return tableGuests;
-  const usedNames = new Set(tableGuests.map((g) => g.name.trim().toLowerCase()));
-  const nextSuggested =
-    DEFAULT_FRIEND_NAMES.find((n) => !usedNames.has(n.toLowerCase())) ??
-    `Convidado ${tableGuests.length}`;
 
   // Generate unique guest id
   let nextNum = tableGuests.length + 1;
@@ -97,7 +99,7 @@ export function addTableGuest(tableGuests: TableGuest[]): TableGuest[] {
     ...tableGuests,
     {
       id: `guest-${nextNum}`,
-      name: nextSuggested,
+      name: '',
       isHost: false,
       restrictions: [],
     },
@@ -130,7 +132,7 @@ export function removeLastIdleGuest(
 
 export function getGuestInitials(name: string): string {
   const clean = name.trim();
-  if (!clean) return 'AM';
+  if (!clean) return '';
   const parts = clean.split(/\s+/).filter(Boolean);
   if (parts.length >= 2) {
     return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
@@ -187,12 +189,12 @@ export function calculateTableSplit(
 
   const sharedPerGuest = guestCount > 0 ? Number((sharedTotal / guestCount).toFixed(2)) : 0;
 
-  const byGuest: GuestSplitRow[] = guests.map((g) => {
+  const byGuest: GuestSplitRow[] = guests.map((g, idx) => {
     const individualTotal = Number((individualTotals.get(g.id) ?? 0).toFixed(2));
     const sharedPortion = guestCount > 1 ? sharedPerGuest : 0;
     return {
       guestId: g.id,
-      name: g.name.trim() || (g.isHost ? 'Você' : 'Amigo'),
+      name: getGuestDisplayLabel(g, idx),
       isHost: g.isHost,
       individualTotal,
       sharedPortion,

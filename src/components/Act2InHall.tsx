@@ -12,6 +12,7 @@ import {
   Sparkles,
   Search,
   Users,
+  User,
   Receipt,
   Gift,
   UserPlus,
@@ -33,6 +34,8 @@ import {
   calculateOrderMetrics,
   calculateTableSplit,
   formatBRL,
+  getGuestDisplayLabel,
+  getGuestDisplayLabelById,
   getGuestInitials,
 } from '../utils/metrics.ts';
 import { SommelierSheet } from './SommelierSheet.tsx';
@@ -52,7 +55,7 @@ interface Act2InHallProps {
   onToggleShareItem: (itemIndex: number) => void;
   onAddGuest: () => void;
   onRemoveGuest: () => boolean;
-  onUpdateGuestName: (guestId: string, name: string) => void;
+  onUpdateGuestName: (guestId: string, name: string, immediate?: boolean) => void;
   onToggleGuestRestriction: (
     guestId: string,
     restriction: DietaryRestriction
@@ -124,8 +127,10 @@ export function Act2InHall({
   );
 
   const isCollaborative = tableGuests.length >= 2;
-  const activeGuest =
-    tableGuests.find((g) => g.id === activeGuestId) ?? tableGuests[0];
+  const activeGuestIdxRaw = tableGuests.findIndex((g) => g.id === activeGuestId);
+  const activeGuestIdx = activeGuestIdxRaw >= 0 ? activeGuestIdxRaw : 0;
+  const activeGuest = tableGuests[activeGuestIdx] ?? tableGuests[0];
+  const activeGuestLabel = getGuestDisplayLabel(activeGuest, activeGuestIdx);
   const activeRestrictions = activeGuest.restrictions;
 
   const menuItems = useMemo(
@@ -229,9 +234,11 @@ export function Act2InHall({
       if (o.sharedWithTable) {
         labels.push(`Mesa ÷${tableGuests.length} (${o.quantity}x)`);
       } else {
-        const owner =
-          tableGuests.find((g) => g.id === o.orderedByGuestId)?.name ??
-          o.orderedByName;
+        const owner = getGuestDisplayLabelById(
+          tableGuests,
+          o.orderedByGuestId,
+          o.orderedByName
+        );
         labels.push(`${owner} (${o.quantity}x)`);
       }
     }
@@ -363,11 +370,13 @@ export function Act2InHall({
                 role="radiogroup"
                 aria-label="Selecionar quem está pedindo agora"
               >
-                {tableGuests.map((guest) => {
+                {tableGuests.map((guest, guestIndex) => {
                   const isSelected = guest.id === activeGuest.id;
                   const guestRow = split.byGuest.find(
                     (r) => r.guestId === guest.id
                   );
+                  const guestLabel = getGuestDisplayLabel(guest, guestIndex);
+                  const hasName = guest.name.trim().length > 0;
                   return (
                     <button
                       key={guest.id}
@@ -390,11 +399,15 @@ export function Act2InHall({
                             : 'bg-white dark:bg-[#18181B] text-[#1A1A1A] dark:text-[#F4F4F5] border border-[#E8E6E1] dark:border-[#27272A]'
                         }`}
                       >
-                        {getGuestInitials(guest.name)}
+                        {hasName ? (
+                          getGuestInitials(guest.name)
+                        ) : (
+                          <User className="w-3.5 h-3.5" aria-hidden="true" />
+                        )}
                       </span>
                       <span className="text-left leading-tight">
                         <span className="block text-xs font-semibold">
-                          {guest.name}
+                          {guestLabel}
                           {guestRow && guestRow.individualTotal > 0 && (
                             <span
                               className={`ml-1 font-normal tabular-nums ${
@@ -435,7 +448,7 @@ export function Act2InHall({
                 />
                 <span>
                   {isCollaborative && !activeGuest.isHost
-                    ? `Restrições de ${activeGuest.name}: `
+                    ? `Restrições de ${activeGuestLabel}: `
                     : 'Restrições: '}
                   <strong>{activeRestrictions.join(' · ')}</strong>
                 </span>
@@ -583,7 +596,7 @@ export function Act2InHall({
                           <span>
                             Atenção
                             {isCollaborative && !activeGuest.isHost
-                              ? ` (${activeGuest.name})`
+                              ? ` (${activeGuestLabel})`
                               : ''}
                             : {violations.join(' · ')}
                           </span>
@@ -653,7 +666,7 @@ export function Act2InHall({
                         <button
                           type="button"
                           onClick={() => onAddItem(item, false, false)}
-                          aria-label={`Adicionar ${item.name} para ${activeGuest.name}`}
+                          aria-label={`Adicionar ${item.name} para ${activeGuestLabel}`}
                           className="h-11 px-3.5 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C] text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
                         >
                           <Plus className="w-3.5 h-3.5" aria-hidden="true" />
@@ -687,7 +700,7 @@ export function Act2InHall({
                 {isLoadingSommelier
                   ? 'Preparando Dica da Casa...'
                   : isCollaborative && !activeGuest.isHost
-                    ? `Dica da Casa para ${activeGuest.name}`
+                    ? `Dica da Casa para ${activeGuestLabel}`
                     : 'Ver Dica da Casa'}
               </span>
               {!isLoadingSommelier && unaddedSommelierCount > 0 && (
@@ -722,9 +735,11 @@ export function Act2InHall({
                 {orderItems.map((orderItem, index) => {
                   const ownerLabel = orderItem.sharedWithTable
                     ? `Mesa ÷${tableGuests.length}`
-                    : tableGuests.find(
-                        (g) => g.id === orderItem.orderedByGuestId
-                      )?.name ?? orderItem.orderedByName;
+                    : getGuestDisplayLabelById(
+                        tableGuests,
+                        orderItem.orderedByGuestId,
+                        orderItem.orderedByName
+                      );
                   return (
                     <li
                       key={`${orderItem.menuItemId}-${orderItem.orderedByGuestId}-${orderItem.sharedWithTable ? 'shared' : 'solo'}-${index}`}
@@ -822,7 +837,7 @@ export function Act2InHall({
                   </div>
                   <div className="flex items-center gap-2 flex-wrap mt-0.5">
                     <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
-                      Parte de {activeGuest.name}:{' '}
+                      Parte de {activeGuestLabel}:{' '}
                       <strong
                         data-testid="active-guest-share"
                         className="text-[#1A1A1A] dark:text-[#F4F4F5]"
@@ -887,6 +902,7 @@ export function Act2InHall({
           isLoading={isLoadingSommelier}
           triggerDishName={sommelierTriggerDishName}
           activeGuest={activeGuest}
+          activeGuestLabel={activeGuestLabel}
           isCollaborative={isCollaborative}
           activeRestrictions={activeRestrictions}
           menuItems={menuItems}

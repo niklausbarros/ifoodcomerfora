@@ -44,6 +44,7 @@ import {
   formatBRL,
   generateReservationCode,
   getCircadianModeFromHour,
+  getGuestDisplayLabel,
   getGuestInitials,
   MAX_GUESTS_PER_TABLE,
   removeLastIdleGuest,
@@ -565,12 +566,22 @@ test('Mesa Colaborativa: guest generation, invite URL, per-person + shared bill 
   assert.equal(groupGuests.length, 4);
   assert.deepEqual(
     groupGuests.map((g) => g.name),
-    ['Você', 'Ana', 'Bruno', 'Carla']
+    ['Você', '', '', '']
+  );
+  assert.deepEqual(
+    groupGuests.map((g, idx) => getGuestDisplayLabel(g, idx)),
+    ['Você', 'Convidado 2', 'Convidado 3', 'Convidado 4']
   );
   assert.deepEqual(groupGuests[0].restrictions, ['Sem glúten']);
   assert.deepEqual(groupGuests[1].restrictions, []);
-  assert.equal(getGuestInitials('Ana'), 'AN');
+  assert.equal(getGuestInitials(''), '');
+  assert.equal(getGuestInitials('Emanuel'), 'EM');
   assert.equal(getGuestInitials('Maria Clara'), 'MC');
+
+  // Adding a guest via + creates a blank slot (no fictional names)
+  const withAdded = addTableGuest(soloGuests);
+  assert.equal(withAdded.length, 2);
+  assert.equal(withAdded[1].name, '');
 
   // 2. Invite URL builder
   const inviteUrl = buildTableInviteUrl('IFD-4821', 'http://localhost:3000');
@@ -591,13 +602,13 @@ test('Mesa Colaborativa: guest generation, invite URL, per-person + shared bill 
     },
     {
       menuItemId: 1002,
-      name: 'Prato da Ana',
+      name: 'Prato do Convidado 2',
       category: 'Prato' as const,
       price: 50,
       quantity: 1,
       viaUpsellIA: false,
       orderedByGuestId: 'guest-2',
-      orderedByName: 'Ana',
+      orderedByName: 'Convidado 2',
       sharedWithTable: false,
     },
     {
@@ -613,13 +624,13 @@ test('Mesa Colaborativa: guest generation, invite URL, per-person + shared bill 
     },
     {
       menuItemId: 1025,
-      name: 'Prato do Bruno',
+      name: 'Prato do Convidado 3',
       category: 'Prato' as const,
       price: 60,
       quantity: 1,
       viaUpsellIA: false,
       orderedByGuestId: 'guest-3',
-      orderedByName: 'Bruno',
+      orderedByName: 'Convidado 3',
       sharedWithTable: false,
     },
   ];
@@ -629,9 +640,12 @@ test('Mesa Colaborativa: guest generation, invite URL, per-person + shared bill 
   assert.equal(split.sharedTotal, 40);
   assert.equal(split.sharedPerGuest, 10);
   assert.equal(split.byGuest[0].totalShare, 70); // Você: 60 + 10
-  assert.equal(split.byGuest[1].totalShare, 60); // Ana: 50 + 10
-  assert.equal(split.byGuest[2].totalShare, 70); // Bruno: 60 + 10
-  assert.equal(split.byGuest[3].totalShare, 10); // Carla: 0 + 10
+  assert.equal(split.byGuest[1].totalShare, 60); // Convidado 2: 50 + 10
+  assert.equal(split.byGuest[1].name, 'Convidado 2');
+  assert.equal(split.byGuest[2].totalShare, 70); // Convidado 3: 60 + 10
+  assert.equal(split.byGuest[2].name, 'Convidado 3');
+  assert.equal(split.byGuest[3].totalShare, 10); // Convidado 4: 0 + 10
+  assert.equal(split.byGuest[3].name, 'Convidado 4');
 
   // 4. Participant-aware Sommelier speaks directly to Ana and respects Sem lactose
   const rest = RESTAURANTS[0];
@@ -765,12 +779,14 @@ test('Real ?mesa= deep link: UTF-8 round-trip for 10 guests + order items, compa
   assert.deepEqual(decoded.guests[1].restrictions, ['Sem lactose']);
   assert.equal(decoded.guests[2].name, 'Conceição');
   assert.deepEqual(decoded.guests[2].restrictions, ['Vegano', 'Sem glúten']);
+  assert.equal(decoded.guests[3].name, ''); // Blank slots survive ?mesa= round-trip!
   assert.equal(decoded.items.length, 2);
 
   const hydrated = hydrateInvitePayload(decoded);
   assert.ok(hydrated);
   assert.equal(hydrated.reservation.restaurantId, rest.id);
   assert.equal(hydrated.reservation.guests, 10);
+  assert.equal(hydrated.reservation.tableGuests[3].name, '');
   assert.equal(hydrated.reservation.seatingArea, 'Área silenciosa');
   assert.equal(hydrated.orderItems.length, 2);
   assert.equal(hydrated.orderItems[0].quantity, 2);
@@ -1010,20 +1026,21 @@ test('Named companion extraction: detects real names + inline restrictions, igno
     { name: 'Sofia', restrictions: ['Vegano'] },
   ]);
 
-  // 5. buildInitialTableGuests fills real names first, avoids colliding with default 'Ana', preserves restrictions
+  // 5. buildInitialTableGuests fills real names first and leaves remaining seats blank (no fictional names!)
   const guests = buildInitialTableGuests(4, ['Sem glúten'], [
     { name: 'Emanuel', restrictions: [] },
-    { name: 'Ana', restrictions: ['Sem lactose'] },
+    { name: 'Thainá', restrictions: ['Sem lactose'] },
   ]);
   assert.equal(guests.length, 4);
   assert.deepEqual(
     guests.map((g) => g.name),
-    ['Você', 'Emanuel', 'Ana', 'Bruno']
+    ['Você', 'Emanuel', 'Thainá', '']
   );
   assert.deepEqual(guests[0].restrictions, ['Sem glúten']);
   assert.deepEqual(guests[1].restrictions, []);
   assert.deepEqual(guests[2].restrictions, ['Sem lactose']);
   assert.equal(getGuestInitials(guests[1].name), 'EM');
+  assert.equal(getGuestDisplayLabel(guests[3], 3), 'Convidado 4');
 });
 
 test('Firebase RTDB REST sync serialization: clean URL, non-colliding concurrent keys, guestsMap/itemsMap round-trip, and full-table coupon tier jump', () => {
@@ -1505,13 +1522,40 @@ test('21. Expanded Portuguese companion extraction (levar, niver, surpreender, e
   assert.deepEqual(mergedDup[0].restrictions, ['Sem lactose', 'Sem glúten']);
   assert.equal(mergedDup[1].name, 'Thainá');
 
-  // 7. Extra seats beyond 1 + companions fill with non-colliding defaults without displacing Emanuel
+  // 7. Extra seats beyond 1 + companions remain blank (''), never filled with fictional names
   const guests4 = buildInitialTableGuests(4, [], q1);
   assert.equal(guests4.length, 4);
-  assert.equal(guests4[0].name, 'Você');
-  assert.equal(guests4[1].name, 'Emanuel');
-  assert.notEqual(guests4[2].name, 'Emanuel');
-  assert.notEqual(guests4[3].name, 'Emanuel');
+  assert.deepEqual(
+    guests4.map((g) => g.name),
+    ['Você', 'Emanuel', '', '']
+  );
+
+  // 8. Cloud RTDB serialization preserves blank guest slots intact
+  const restSample = RESTAURANTS[0];
+  const blankRes = {
+    code: 'IFD-5510',
+    restaurantId: restSample.id,
+    restaurantName: restSample.name,
+    neighborhood: restSample.neighborhood,
+    cuisine: restSample.cuisine,
+    dateIso: '2026-11-27',
+    dateLabel: '27/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 3,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: getBookingBenefitForRestaurant(restSample, 'jantar'),
+    restrictions: [],
+    tableGuests: buildInitialTableGuests(3, [], []),
+    createdAt: new Date().toISOString(),
+  };
+  const parsedBlank = parseCloudTablePayload(buildCloudTablePayload(blankRes, []));
+  assert.ok(parsedBlank);
+  assert.deepEqual(
+    parsedBlank!.guests.map((g) => g.name),
+    ['Você', '', '']
+  );
 });
 
 

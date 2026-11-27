@@ -76,7 +76,7 @@ interface Act1DiscoveryProps {
   ) => void;
   onAddGuest: () => void;
   onRemoveGuest: () => boolean;
-  onUpdateGuestName: (guestId: string, name: string) => void;
+  onUpdateGuestName: (guestId: string, name: string, immediate?: boolean) => void;
   onToggleGuestRestriction: (
     guestId: string,
     restriction: DietaryRestriction

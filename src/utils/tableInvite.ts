@@ -10,6 +10,7 @@ import type {
   TableGuest,
 } from '../types/journey.ts';
 import { inferMealPeriodFromTimeSlot } from './mealIntent.ts';
+import { getGuestDisplayLabel } from './metrics.ts';
 
 export const MAX_TABLE_GUESTS = 10;
 
@@ -314,12 +315,14 @@ export function encodeTableInvite(state: TableInvitePayload): string {
     ...(state.dateIso ? { di: state.dateIso } : {}),
     ...(state.area && state.area !== 'Principal' ? { a: state.area } : {}),
     ...(state.note ? { n: state.note.slice(0, 120) } : {}),
-    g: state.guests.slice(0, MAX_TABLE_GUESTS).map((guest) => {
+    g: state.guests.slice(0, MAX_TABLE_GUESTS).map((guest, idx) => {
       const rCodes = guest.restrictions
         .map((r) => RESTRICTION_TO_CODE[r])
         .filter(Boolean)
         .join('');
-      return rCodes ? [guest.id, guest.name.trim() || 'Convidado', rCodes] : [guest.id, guest.name.trim() || 'Convidado'];
+      const isHost = guest.id === 'host' || idx === 0;
+      const cleanName = isHost ? guest.name.trim() || 'Você' : guest.name.trim();
+      return rCodes ? [guest.id, cleanName, rCodes] : [guest.id, cleanName];
     }),
     ...(state.items.length > 0
       ? {
@@ -405,17 +408,21 @@ export function decodeTableInvite(encoded: string): TableInvitePayload | null {
     const guests: TableInviteGuestPayload[] = [];
     for (const entry of rawGuests) {
       if (Array.isArray(entry) && typeof entry[0] === 'string' && typeof entry[1] === 'string') {
+        const isHost = entry[0] === 'host' || guests.length === 0;
+        const trimmed = entry[1].trim();
         guests.push({
           id: entry[0],
-          name: entry[1].trim() || 'Convidado',
+          name: isHost ? trimmed || 'Você' : trimmed,
           restrictions: parseRestrictionsList(entry[2]),
         });
       } else if (entry && typeof entry === 'object') {
         const obj = entry as Record<string, unknown>;
         if (typeof obj.id === 'string' && typeof obj.name === 'string') {
+          const isHost = obj.id === 'host' || guests.length === 0;
+          const trimmed = obj.name.trim();
           guests.push({
             id: obj.id,
-            name: obj.name.trim() || 'Convidado',
+            name: isHost ? trimmed || 'Você' : trimmed,
             restrictions: parseRestrictionsList(obj.restrictions),
           });
         }
@@ -579,13 +586,14 @@ export function hydrateInvitePayload(
 
   const menu = getMenuByRestaurantId(restaurant.id);
   const menuById = new Map(menu.map((item) => [item.id, item]));
-  const guestById = new Map(tableGuests.map((g) => [g.id, g]));
 
   const orderItems: OrderItem[] = [];
   for (const item of payload.items) {
     const menuItem = menuById.get(item.itemId);
     if (!menuItem) continue;
-    const owner = guestById.get(item.guestId) ?? tableGuests[0];
+    const ownerIdx = tableGuests.findIndex((g) => g.id === item.guestId);
+    const resolvedIdx = ownerIdx >= 0 ? ownerIdx : 0;
+    const owner = tableGuests[resolvedIdx];
     orderItems.push({
       menuItemId: menuItem.id,
       name: menuItem.name,
@@ -594,7 +602,7 @@ export function hydrateInvitePayload(
       quantity: Math.max(1, item.qty),
       viaUpsellIA: Boolean(item.viaUpsellIA),
       orderedByGuestId: owner.id,
-      orderedByName: owner.name,
+      orderedByName: getGuestDisplayLabel(owner, resolvedIdx),
       sharedWithTable: Boolean(item.shared),
     });
   }

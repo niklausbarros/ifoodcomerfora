@@ -27,6 +27,7 @@ interface SommelierSheetProps {
   isLoading: boolean;
   triggerDishName: string | null;
   activeGuest: TableGuest;
+  activeGuestLabel?: string;
   isCollaborative: boolean;
   activeRestrictions: DietaryRestriction[];
   menuItems: MenuItem[];
@@ -41,6 +42,7 @@ export function SommelierSheet({
   isLoading,
   triggerDishName,
   activeGuest,
+  activeGuestLabel,
   isCollaborative,
   activeRestrictions,
   menuItems,
@@ -55,6 +57,11 @@ export function SommelierSheet({
   >({});
 
   if (!isOpen) return null;
+
+  const displayGuestLabel =
+    activeGuestLabel?.trim() ||
+    activeGuest.name.trim() ||
+    (activeGuest.isHost ? 'Você' : 'Convidado');
 
   const toggleDisclosure = (slotKey: string, panel: 'why' | 'allergen') => {
     setExpandedDetail((prev) => ({
@@ -120,7 +127,7 @@ export function SommelierSheet({
             type="button"
             onClick={() => handleAddFromSheet(item, false)}
             data-testid={`sommelier-add-${slotKey}`}
-            aria-label={`Adicionar ${item.name} para ${activeGuest.name}`}
+            aria-label={`Adicionar ${item.name} para ${displayGuestLabel}`}
             className={`h-10 px-3.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
               alreadyInOrder
                 ? 'bg-emerald-600 text-white hover:bg-emerald-700'
@@ -236,7 +243,7 @@ export function SommelierSheet({
                 className="font-display text-lg font-bold text-[#1A1A1A] dark:text-[#F4F4F5] leading-snug mt-0.5"
               >
                 {isCollaborative && !activeGuest.isHost
-                  ? `Combina com o pedido de ${activeGuest.name}`
+                  ? `Combina com o pedido de ${displayGuestLabel}`
                   : 'Combina com seu pedido'}
               </h2>
               {activeRestrictions.length > 0 && (

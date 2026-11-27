@@ -21,6 +21,11 @@ interface GuestWelcomeModalProps {
   reservation: Reservation;
   orderItems: OrderItem[];
   onSelectExistingGuest: (guestId: string) => void;
+  onClaimBlankGuest: (
+    guestId: string,
+    name: string,
+    restrictions: DietaryRestriction[]
+  ) => void;
   onJoinAsNewGuest: (name: string, restrictions: DietaryRestriction[]) => void;
 }
 
@@ -28,6 +33,7 @@ export function GuestWelcomeModal({
   reservation,
   orderItems,
   onSelectExistingGuest,
+  onClaimBlankGuest,
   onJoinAsNewGuest,
 }: GuestWelcomeModalProps) {
   const [showCustomForm, setShowCustomForm] = useState(false);
@@ -35,7 +41,13 @@ export function GuestWelcomeModal({
   const [customRestrictions, setCustomRestrictions] = useState<DietaryRestriction[]>([]);
 
   const totalItemsCount = orderItems.reduce((sum, item) => sum + item.quantity, 0);
+  const namedGuests = reservation.tableGuests.filter((g) => g.name.trim().length > 0);
+  const openBlankSlots = reservation.tableGuests.filter(
+    (g) => !g.isHost && g.name.trim().length === 0
+  );
+  const firstBlankSlot = openBlankSlots[0] ?? null;
   const canAddCustom = reservation.tableGuests.length < MAX_GUESTS_PER_TABLE;
+  const shouldRenderNameForm = Boolean(firstBlankSlot) || showCustomForm;
 
   const toggleCustomRestriction = (restriction: DietaryRestriction) => {
     setCustomRestrictions((prev) =>
@@ -49,7 +61,11 @@ export function GuestWelcomeModal({
     e.preventDefault();
     const trimmed = customName.trim();
     if (!trimmed) return;
-    onJoinAsNewGuest(trimmed, customRestrictions);
+    if (firstBlankSlot) {
+      onClaimBlankGuest(firstBlankSlot.id, trimmed, customRestrictions);
+    } else {
+      onJoinAsNewGuest(trimmed, customRestrictions);
+    }
   };
 
   return (
@@ -137,40 +153,47 @@ export function GuestWelcomeModal({
               Quem é você na mesa?
             </h3>
 
-            <div className="grid grid-cols-2 gap-2">
-              {reservation.tableGuests.map((guest) => (
-                <button
-                  key={guest.id}
-                  type="button"
-                  data-testid={`welcome-pick-guest-${guest.id}`}
-                  onClick={() => onSelectExistingGuest(guest.id)}
-                  className="p-2.5 rounded-xl bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] hover:border-[#EA1D2C] text-left flex items-center gap-2.5 transition-all cursor-pointer"
-                >
-                  <span
-                    aria-hidden="true"
-                    className={`w-8 h-8 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
-                      guest.isHost
-                        ? 'bg-[#EA1D2C] text-white'
-                        : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#F4F4F5]'
-                    }`}
+            {/* Only render quick-pick buttons for already-named participants (never empty buttons!) */}
+            {namedGuests.length > 0 && (
+              <div
+                className={`grid gap-2 ${
+                  namedGuests.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
+                }`}
+              >
+                {namedGuests.map((guest) => (
+                  <button
+                    key={guest.id}
+                    type="button"
+                    data-testid={`welcome-pick-guest-${guest.id}`}
+                    onClick={() => onSelectExistingGuest(guest.id)}
+                    className="p-2.5 rounded-xl bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] hover:border-[#EA1D2C] text-left flex items-center gap-2.5 transition-all cursor-pointer"
                   >
-                    {getGuestInitials(guest.name)}
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
-                      {guest.isHost ? `${guest.name} (anfitrião)` : guest.name}
+                    <span
+                      aria-hidden="true"
+                      className={`w-8 h-8 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
+                        guest.isHost
+                          ? 'bg-[#EA1D2C] text-white'
+                          : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#F4F4F5]'
+                      }`}
+                    >
+                      {getGuestInitials(guest.name)}
                     </span>
-                    {guest.restrictions.length > 0 && (
-                      <span className="block text-[10px] text-emerald-700 dark:text-emerald-400 truncate">
-                        {guest.restrictions.join(' · ')}
+                    <span className="min-w-0 flex-1">
+                      <span className="block text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
+                        {guest.isHost ? `${guest.name} (anfitrião)` : guest.name}
                       </span>
-                    )}
-                  </span>
-                </button>
-              ))}
-            </div>
+                      {guest.restrictions.length > 0 && (
+                        <span className="block text-[10px] text-emerald-700 dark:text-emerald-400 truncate">
+                          {guest.restrictions.join(' · ')}
+                        </span>
+                      )}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            )}
 
-            {canAddCustom && !showCustomForm && (
+            {!firstBlankSlot && canAddCustom && !showCustomForm && (
               <button
                 type="button"
                 onClick={() => setShowCustomForm(true)}
@@ -182,9 +205,10 @@ export function GuestWelcomeModal({
               </button>
             )}
 
-            {showCustomForm && (
+            {shouldRenderNameForm && (
               <form
                 onSubmit={handleCustomSubmit}
+                data-testid="welcome-name-form"
                 className="p-3.5 rounded-2xl bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] space-y-3"
               >
                 <div className="space-y-1.5">
@@ -192,17 +216,20 @@ export function GuestWelcomeModal({
                     htmlFor="custom-guest-name"
                     className="block text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]"
                   >
-                    Seu nome na mesa
+                    {firstBlankSlot
+                      ? 'Seu nome para ocupar um lugar na mesa'
+                      : 'Seu nome na mesa'}
                   </label>
                   <input
                     id="custom-guest-name"
+                    data-testid="welcome-claim-name-input"
                     type="text"
                     required
                     maxLength={24}
                     value={customName}
                     onChange={(e) => setCustomName(e.target.value)}
-                    placeholder="Ex: Juliana"
-                    className="w-full h-10 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-sm text-[#1A1A1A] dark:text-[#F4F4F5] focus:outline-none focus:border-[#EA1D2C]"
+                    placeholder="Digite seu nome para entrar na mesa"
+                    className="w-full h-10 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-sm text-[#1A1A1A] dark:text-[#F4F4F5] placeholder:text-[#9CA3AF] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#EA1D2C]"
                   />
                 </div>
 
@@ -235,9 +262,10 @@ export function GuestWelcomeModal({
                 <button
                   type="submit"
                   disabled={!customName.trim()}
+                  data-testid="welcome-claim-submit-btn"
                   className="w-full h-11 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-50 text-white font-display font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
-                  <span>Entrar e ver cardápio</span>
+                  <span>Entrar na mesa</span>
                   <ArrowRight className="w-4 h-4" aria-hidden="true" />
                 </button>
               </form>

@@ -10,6 +10,7 @@ import {
   Ticket,
   Calendar,
   Users,
+  User,
 } from 'lucide-react';
 import { FEEDBACK_TAGS } from '../data/mockData.ts';
 import type {
@@ -24,6 +25,8 @@ import {
   calculateOrderMetrics,
   calculateTableSplit,
   formatBRL,
+  getGuestDisplayLabel,
+  getGuestDisplayLabelById,
   getGuestInitials,
 } from '../utils/metrics.ts';
 
@@ -96,8 +99,10 @@ export function Act3PostVisit({
   );
 
   const isCollaborative = tableGuests.length >= 2;
-  const evaluator =
-    tableGuests.find((g) => g.id === activeGuestId) ?? tableGuests[0];
+  const evaluatorIdxRaw = tableGuests.findIndex((g) => g.id === activeGuestId);
+  const evaluatorIdx = evaluatorIdxRaw >= 0 ? evaluatorIdxRaw : 0;
+  const evaluator = tableGuests[evaluatorIdx] ?? tableGuests[0];
+  const evaluatorLabel = getGuestDisplayLabel(evaluator, evaluatorIdx);
 
   const metrics = useMemo(
     () => calculateOrderMetrics(orderItems),
@@ -166,8 +171,10 @@ export function Act3PostVisit({
             Quem está avaliando?
           </span>
           <div className="flex items-center gap-1.5 flex-wrap">
-            {tableGuests.map((guest) => {
+            {tableGuests.map((guest, idx) => {
               const selected = guest.id === evaluator.id;
+              const hasName = guest.name.trim().length > 0;
+              const guestLabel = getGuestDisplayLabel(guest, idx);
               return (
                 <button
                   key={guest.id}
@@ -180,10 +187,14 @@ export function Act3PostVisit({
                       : 'bg-white dark:bg-[#18181B] text-[#6B7280] dark:text-[#A1A1AA] border-[#E8E6E1] dark:border-[#27272A]'
                   }`}
                 >
-                  <span className="text-[10px] font-bold opacity-80">
-                    {getGuestInitials(guest.name)}
+                  <span className="text-[10px] font-bold opacity-80 inline-flex items-center">
+                    {hasName ? (
+                      getGuestInitials(guest.name)
+                    ) : (
+                      <User className="w-3 h-3" aria-hidden="true" />
+                    )}
                   </span>
-                  <span>{guest.name}</span>
+                  <span>{guestLabel}</span>
                 </button>
               );
             })}
@@ -228,7 +239,7 @@ export function Act3PostVisit({
                     data-testid="act3-payable-label"
                     className="text-xs text-[#6B7280] dark:text-[#A1A1AA]"
                   >
-                    {evaluator.isHost ? 'Sua parte' : `Parte de ${evaluator.name}`}
+                    {evaluator.isHost ? 'Sua parte' : `Parte de ${evaluatorLabel}`}
                   </p>
                   <p
                     data-testid="act3-payable-amount"
@@ -294,8 +305,11 @@ export function Act3PostVisit({
               {orderItems.map((item, idx) => {
                 const ownerTag = item.sharedWithTable
                   ? `Mesa ÷${tableGuests.length}`
-                  : tableGuests.find((g) => g.id === item.orderedByGuestId)?.name ??
-                    item.orderedByName;
+                  : getGuestDisplayLabelById(
+                      tableGuests,
+                      item.orderedByGuestId,
+                      item.orderedByName
+                    );
                 return (
                   <li
                     key={`${item.menuItemId}-${item.orderedByGuestId}-${item.viaUpsellIA ? 'dica' : 'direto'}-${idx}`}
@@ -469,7 +483,7 @@ export function Act3PostVisit({
           <div className="space-y-2.5">
             <h2 className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
               {isCollaborative && !evaluator.isHost
-                ? `Como foi a experiência pra ${evaluator.name}?`
+                ? `Como foi a experiência pra ${evaluatorLabel}?`
                 : 'Como foi sua experiência?'}
             </h2>
             <div

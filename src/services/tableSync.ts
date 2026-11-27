@@ -13,6 +13,7 @@ import type {
   VisitHistoryRecord,
 } from '../types/journey.ts';
 import { inferMealPeriodFromTimeSlot } from '../utils/mealIntent.ts';
+import { getGuestDisplayLabel } from '../utils/metrics.ts';
 import {
   getBookingBenefitForRestaurant,
   getUpcomingReservationDays,
@@ -236,7 +237,7 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     parsedGuestEntries.push({
       guest: {
         id,
-        name: name || (isHost ? 'Você' : 'Convidado'),
+        name: isHost ? name || 'Você' : name,
         isHost,
         restrictions: sanitizeRestrictions(g.restrictions),
       },
@@ -256,7 +257,6 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
       ? parsedGuestEntries.map((entry) => entry.guest)
       : [{ id: 'host', name: 'Você', isHost: true, restrictions: [] }];
 
-  const guestById = new Map(guests.map((g) => [g.id, g]));
   const menu = getMenuByRestaurantId(restaurant.id);
   const menuById = new Map(menu.map((m) => [m.id, m]));
 
@@ -292,11 +292,12 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
       typeof it.orderedByGuestId === 'string' && it.orderedByGuestId.trim()
         ? it.orderedByGuestId.trim()
         : guests[0].id;
-    const owner = guestById.get(rawGuestId);
+    const ownerIdx = guests.findIndex((g) => g.id === rawGuestId);
+    const owner = ownerIdx >= 0 ? guests[ownerIdx] : undefined;
     const orderedByName =
-      owner?.name ||
+      (owner && owner.name.trim()) ||
       (typeof it.orderedByName === 'string' && it.orderedByName.trim()) ||
-      guests[0].name;
+      (owner ? getGuestDisplayLabel(owner, ownerIdx) : getGuestDisplayLabel(guests[0], 0));
 
     const item: OrderItem = {
       menuItemId,
@@ -387,11 +388,11 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
       typeof rev.couponCode === 'string' ? rev.couponCode.trim() : '';
     if (!guestId || !couponCode) continue;
 
-    const owner = guestById.get(guestId);
+    const ownerIdx = guests.findIndex((g) => g.id === guestId);
+    const owner = ownerIdx >= 0 ? guests[ownerIdx] : undefined;
     const guestName =
       (typeof rev.guestName === 'string' && rev.guestName.trim()) ||
-      owner?.name ||
-      'Participante';
+      (owner ? getGuestDisplayLabel(owner, ownerIdx) : 'Participante');
     const rating = Math.max(
       1,
       Math.min(5, Math.round(Number(rev.rating) || 5))

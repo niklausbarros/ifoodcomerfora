@@ -41,6 +41,7 @@ import {
   calculateTableSplit,
   generateReservationCode,
   getCircadianModeFromHour,
+  getGuestDisplayLabel,
   removeLastIdleGuest,
 } from './utils/metrics.ts';
 import {
@@ -539,17 +540,26 @@ export default function App() {
     );
   }, [journey.reservation]);
 
+  const activeGuestIndex = useMemo(() => {
+    const idx = tableGuests.findIndex((g) => g.id === journey.activeGuestId);
+    return idx >= 0 ? idx : 0;
+  }, [tableGuests, journey.activeGuestId]);
+
   const activeGuest: TableGuest = useMemo(() => {
     return (
-      tableGuests.find((g) => g.id === journey.activeGuestId) ??
-      tableGuests[0] ?? {
+      tableGuests[activeGuestIndex] ?? {
         id: 'host',
         name: 'Você',
         isHost: true,
         restrictions: journey.reservation?.restrictions ?? [],
       }
     );
-  }, [tableGuests, journey.activeGuestId, journey.reservation]);
+  }, [tableGuests, activeGuestIndex, journey.reservation]);
+
+  const activeGuestDisplayLabel = useMemo(
+    () => getGuestDisplayLabel(activeGuest, activeGuestIndex),
+    [activeGuest, activeGuestIndex]
+  );
 
   // Trigger Dica da Casa aware of active participant, their dishes, and their individual restrictions
   const activeGuestMainDishIds = useMemo(
@@ -598,7 +608,7 @@ export default function App() {
 
   const sommelierTriggerKey =
     journey.reservation && effectiveSommelierDishIds.length > 0
-      ? `${journey.reservation.restaurantId}:${activeGuest.id}:${activeGuest.name}:${effectiveSommelierDishIds.join(',')}:${activeGuest.restrictions.join(',')}:${tableGuests.length}`
+      ? `${journey.reservation.restaurantId}:${activeGuest.id}:${activeGuestDisplayLabel}:${effectiveSommelierDishIds.join(',')}:${activeGuest.restrictions.join(',')}:${tableGuests.length}`
       : '';
 
   useEffect(() => {
@@ -622,7 +632,7 @@ export default function App() {
           effectiveSommelierDishIds,
           activeGuest.restrictions,
           {
-            activeGuestName: activeGuest.name,
+            activeGuestName: activeGuestDisplayLabel,
             isHost: activeGuest.isHost,
             guestCount: Math.max(1, tableGuests.length),
             tableDishNames,
@@ -650,7 +660,7 @@ export default function App() {
     sommelierTriggerKey,
     journey.reservation,
     activeGuest.id,
-    activeGuest.name,
+    activeGuestDisplayLabel,
     activeGuest.isHost,
     activeGuest.restrictions,
     tableGuests.length,
@@ -839,17 +849,24 @@ export default function App() {
   }, [runCloudWrite]);
 
   const handleUpdateGuestName = useCallback(
-    (guestId: string, name: string) => {
+    (guestId: string, name: string, immediate = false) => {
       shouldBroadcastSyncRef.current = true;
       lastLocalMutationSeqRef.current += 1;
       setJourney((prev) => {
         if (!prev.reservation) return prev;
+        const guestIdx = prev.reservation.tableGuests.findIndex(
+          (g) => g.id === guestId
+        );
         const updatedGuests = prev.reservation.tableGuests.map((g) =>
           g.id === guestId ? { ...g, name } : g
         );
+        const resolvedOwnerLabel =
+          guestIdx >= 0
+            ? getGuestDisplayLabel(updatedGuests[guestIdx], guestIdx)
+            : name.trim();
         const updatedOrders = prev.orderItems.map((o) =>
           o.orderedByGuestId === guestId
-            ? { ...o, orderedByName: name.trim() || o.orderedByName }
+            ? { ...o, orderedByName: resolvedOwnerLabel || o.orderedByName }
             : o
         );
         return {
@@ -862,9 +879,7 @@ export default function App() {
         };
       });
 
-      const existingTimer = nameSyncTimersRef.current.get(guestId);
-      if (existingTimer) clearTimeout(existingTimer);
-      const timer = setTimeout(() => {
+      const flushToCloud = () => {
         nameSyncTimersRef.current.delete(guestId);
         const current = journeyRef.current;
         if (!current.reservation) return;
@@ -872,10 +887,14 @@ export default function App() {
           (g) => g.id === guestId
         );
         if (idx < 0) return;
-        const targetGuest = current.reservation.tableGuests[idx];
-        const ownedItems = current.orderItems.filter(
-          (o) => o.orderedByGuestId === guestId
-        );
+        const targetGuest: TableGuest = {
+          ...current.reservation.tableGuests[idx],
+          name,
+        };
+        const resolvedLabel = getGuestDisplayLabel(targetGuest, idx);
+        const ownedItems = current.orderItems
+          .filter((o) => o.orderedByGuestId === guestId)
+          .map((o) => ({ ...o, orderedByName: resolvedLabel }));
         const code = current.reservation.code;
         void runCloudWrite(async () => {
           const okGuest = await syncUpsertGuest(code, targetGuest, idx);
@@ -886,7 +905,17 @@ export default function App() {
           }
           return okGuest;
         });
-      }, 280);
+      };
+
+      const existingTimer = nameSyncTimersRef.current.get(guestId);
+      if (existingTimer) clearTimeout(existingTimer);
+
+      if (immediate) {
+        flushToCloud();
+        return;
+      }
+
+      const timer = setTimeout(flushToCloud, 280);
       nameSyncTimersRef.current.set(guestId, timer);
     },
     [runCloudWrite]
@@ -958,20 +987,80 @@ export default function App() {
 
   const handleSelectExistingGuestFromWelcome = useCallback(
     (guestId: string) => {
-      const picked = journey.reservation?.tableGuests.find(
-        (g) => g.id === guestId
-      );
+      const guests = journey.reservation?.tableGuests ?? [];
+      const pickedIdx = guests.findIndex((g) => g.id === guestId);
+      const picked = pickedIdx >= 0 ? guests[pickedIdx] : undefined;
       setJourney((prev) => ({
         ...prev,
         activeGuestId: guestId,
       }));
       setWelcomeModalOpen(false);
       if (picked) {
-        setJoinedGuestNotice(picked.name);
+        setJoinedGuestNotice(getGuestDisplayLabel(picked, pickedIdx));
       }
       clearMesaQueryParam();
     },
     [journey.reservation]
+  );
+
+  const handleClaimBlankGuestFromWelcome = useCallback(
+    (guestId: string, name: string, restrictions: DietaryRestriction[]) => {
+      const cleanName = name.trim();
+      const current = journeyRef.current;
+      const currentRes = current.reservation;
+      if (!cleanName || !currentRes) return;
+
+      const guestIdx = currentRes.tableGuests.findIndex((g) => g.id === guestId);
+      if (guestIdx < 0) return;
+
+      const existingSlot = currentRes.tableGuests[guestIdx];
+      const updatedGuest: TableGuest = {
+        ...existingSlot,
+        name: cleanName,
+        restrictions:
+          restrictions.length > 0 ? [...restrictions] : [...existingSlot.restrictions],
+      };
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => {
+        if (!prev.reservation) return prev;
+        const updatedGuests = prev.reservation.tableGuests.map((g) =>
+          g.id === guestId ? updatedGuest : g
+        );
+        const updatedOrders = prev.orderItems.map((o) =>
+          o.orderedByGuestId === guestId
+            ? { ...o, orderedByName: cleanName }
+            : o
+        );
+        return {
+          ...prev,
+          activeGuestId: guestId,
+          reservation: {
+            ...prev.reservation,
+            tableGuests: updatedGuests,
+          },
+          orderItems: updatedOrders,
+        };
+      });
+      setWelcomeModalOpen(false);
+      setJoinedGuestNotice(cleanName);
+      clearMesaQueryParam();
+
+      const ownedItems = current.orderItems
+        .filter((o) => o.orderedByGuestId === guestId)
+        .map((o) => ({ ...o, orderedByName: cleanName }));
+
+      void runCloudWrite(async () => {
+        const okGuest = await syncUpsertGuest(currentRes.code, updatedGuest, guestIdx);
+        if (ownedItems.length > 0) {
+          await Promise.all(
+            ownedItems.map((it) => syncUpsertItem(currentRes.code, it))
+          );
+        }
+        return okGuest;
+      });
+    },
+    [runCloudWrite]
   );
 
   const handleJoinAsNewGuestFromWelcome = useCallback(
@@ -1026,14 +1115,21 @@ export default function App() {
     (item: MenuItem, viaUpsellIA: boolean, sharedWithTable = false) => {
       const current = journeyRef.current;
       const guests = current.reservation?.tableGuests ?? [];
+      const currentGuestIdxRaw = guests.findIndex(
+        (g) => g.id === current.activeGuestId
+      );
+      const currentGuestIdx = currentGuestIdxRaw >= 0 ? currentGuestIdxRaw : 0;
       const currentGuest =
-        guests.find((g) => g.id === current.activeGuestId) ??
-        guests[0] ?? {
+        guests[currentGuestIdx] ?? {
           id: 'host',
           name: 'Você',
           isHost: true,
           restrictions: [],
         };
+      const currentGuestLabel = getGuestDisplayLabel(
+        currentGuest,
+        currentGuestIdx
+      );
 
       // Auto-open Sommelier Bottom Sheet when adding a main dish unless active guest ALREADY has both drink & dessert
       if (
@@ -1082,7 +1178,7 @@ export default function App() {
           quantity: 1,
           viaUpsellIA,
           orderedByGuestId: currentGuest.id,
-          orderedByName: currentGuest.name.trim() || 'Você',
+          orderedByName: currentGuestLabel,
           sharedWithTable: isShared,
         };
         nextOrderItems.push(resultingItem);
@@ -1241,8 +1337,12 @@ export default function App() {
       }
 
       const isCollaborative = finalGuests.length >= 2;
-      const evaluator =
-        finalGuests.find((g) => g.id === current.activeGuestId) ?? finalGuests[0];
+      const evaluatorIdxRaw = finalGuests.findIndex(
+        (g) => g.id === current.activeGuestId
+      );
+      const evaluatorIdx = evaluatorIdxRaw >= 0 ? evaluatorIdxRaw : 0;
+      const evaluator = finalGuests[evaluatorIdx] ?? finalGuests[0];
+      const evaluatorName = getGuestDisplayLabel(evaluator, evaluatorIdx);
       const split = calculateTableSplit(finalOrderItems, finalGuests);
       const evaluatorRow =
         split.byGuest.find((r) => r.guestId === evaluator.id) ??
@@ -1271,7 +1371,7 @@ export default function App() {
         current.feedbackTags,
         {
           spentOverride: effectiveSpent,
-          evaluatorName: evaluator.name,
+          evaluatorName,
           isHost: evaluator.isHost,
         }
       );
@@ -1285,8 +1385,6 @@ export default function App() {
         hour: '2-digit',
         minute: '2-digit',
       });
-      const evaluatorName =
-        evaluator.name.trim() || (evaluator.isHost ? 'Você' : 'Participante');
       const roundedSpent = Number(effectiveSpent.toFixed(2));
 
       const newReview: TableReview = {
@@ -1701,6 +1799,7 @@ export default function App() {
           reservation={journey.reservation}
           orderItems={journey.orderItems}
           onSelectExistingGuest={handleSelectExistingGuestFromWelcome}
+          onClaimBlankGuest={handleClaimBlankGuestFromWelcome}
           onJoinAsNewGuest={handleJoinAsNewGuestFromWelcome}
         />
       )}
