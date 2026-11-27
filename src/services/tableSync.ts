@@ -9,6 +9,8 @@ import type {
   Restaurant,
   SeatingArea,
   TableGuest,
+  TableReview,
+  VisitHistoryRecord,
 } from '../types/journey.ts';
 import { inferMealPeriodFromTimeSlot } from '../utils/mealIntent.ts';
 import {
@@ -73,6 +75,7 @@ export interface CloudTablePayload {
   bookingBenefit: BookingBenefit;
   guestsMap: Record<string, CloudGuestRecord>;
   itemsMap: Record<string, CloudOrderItemRecord>;
+  reviewsMap?: Record<string, TableReview>;
   updatedAt: number;
 }
 
@@ -81,6 +84,7 @@ export interface ParsedLiveTable {
   restaurant: Restaurant;
   guests: TableGuest[];
   tableItems: OrderItem[];
+  tableReviews: TableReview[];
   updatedAt: number;
 }
 
@@ -148,7 +152,8 @@ export function toCloudOrderItemRecord(item: OrderItem): CloudOrderItemRecord {
 
 export function buildCloudTablePayload(
   reservation: Reservation,
-  orderItems: OrderItem[]
+  orderItems: OrderItem[],
+  tableReviews: TableReview[] = []
 ): CloudTablePayload {
   const guestsMap: Record<string, CloudGuestRecord> = {};
   const guests = reservation.tableGuests ?? [];
@@ -163,6 +168,12 @@ export function buildCloudTablePayload(
     itemsMap[record.id] = record;
   }
 
+  const reviewsMap: Record<string, TableReview> = {};
+  for (const review of tableReviews) {
+    const key = sanitizeRtdbKey(review.guestId);
+    reviewsMap[key] = { ...review };
+  }
+
   return {
     rid: reservation.restaurantId,
     code: reservation.code,
@@ -175,6 +186,7 @@ export function buildCloudTablePayload(
     bookingBenefit: reservation.bookingBenefit,
     guestsMap,
     itemsMap,
+    ...(Object.keys(reviewsMap).length > 0 ? { reviewsMap } : {}),
     updatedAt: Date.now(),
   };
 }
@@ -361,11 +373,78 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     createdAt: new Date().toISOString(),
   };
 
+  const reviewsRaw =
+    obj.reviewsMap && typeof obj.reviewsMap === 'object'
+      ? Object.values(obj.reviewsMap as Record<string, unknown>)
+      : [];
+
+  const tableReviews: TableReview[] = [];
+  for (const entry of reviewsRaw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const rev = entry as Record<string, unknown>;
+    const guestId = typeof rev.guestId === 'string' ? rev.guestId.trim() : '';
+    const couponCode =
+      typeof rev.couponCode === 'string' ? rev.couponCode.trim() : '';
+    if (!guestId || !couponCode) continue;
+
+    const owner = guestById.get(guestId);
+    const guestName =
+      (typeof rev.guestName === 'string' && rev.guestName.trim()) ||
+      owner?.name ||
+      'Participante';
+    const rating = Math.max(
+      1,
+      Math.min(5, Math.round(Number(rev.rating) || 5))
+    );
+    const tags = Array.isArray(rev.tags)
+      ? rev.tags.filter((t): t is string => typeof t === 'string' && t.trim().length > 0)
+      : [];
+    const isDetractor =
+      typeof rev.isDetractor === 'boolean' ? rev.isDetractor : rating <= 3;
+    const paidAmount = Math.max(0, Number(rev.paidAmount) || 0);
+    const discountPercent = Math.max(0, Number(rev.discountPercent) || 0);
+    const maxDiscountCap = Math.max(0, Number(rev.maxDiscountCap) || 0);
+    const estimatedIncrementalRevenue = Math.max(
+      0,
+      Number(rev.estimatedIncrementalRevenue) || 0
+    );
+    const message = typeof rev.message === 'string' ? rev.message : '';
+    const createdAt =
+      typeof rev.createdAt === 'string' && rev.createdAt.trim()
+        ? rev.createdAt.trim()
+        : new Date(0).toISOString();
+
+    tableReviews.push({
+      guestId,
+      guestName,
+      rating,
+      tags,
+      isDetractor,
+      paidAmount,
+      couponCode,
+      discountPercent,
+      maxDiscountCap,
+      estimatedIncrementalRevenue,
+      message,
+      createdAt,
+    });
+  }
+
+  tableReviews.sort((a, b) => {
+    const tA = Date.parse(a.createdAt);
+    const tB = Date.parse(b.createdAt);
+    if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+      return tA - tB;
+    }
+    return a.createdAt.localeCompare(b.createdAt) || a.guestId.localeCompare(b.guestId);
+  });
+
   return {
     reservation,
     restaurant,
     guests,
     tableItems,
+    tableReviews,
     updatedAt:
       typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
         ? obj.updatedAt
@@ -379,7 +458,8 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
  */
 export function computeTableSyncSignature(
   guests: TableGuest[],
-  orderItems: OrderItem[]
+  orderItems: OrderItem[],
+  tableReviews: TableReview[] = []
 ): string {
   const gSig = guests
     .map(
@@ -394,7 +474,14 @@ export function computeTableSyncSignature(
     )
     .sort()
     .join('|');
-  return `${gSig}##${iSig}`;
+  const rSig = [...tableReviews]
+    .map(
+      (r) =>
+        `${r.guestId}:${r.guestName}:${r.rating}:${r.isDetractor ? 'D' : 'P'}:${r.paidAmount}:${r.couponCode}:${r.discountPercent}:${r.maxDiscountCap}:${r.estimatedIncrementalRevenue}:${r.createdAt}`
+    )
+    .sort()
+    .join('|');
+  return `${gSig}##${iSig}##${rSig}`;
 }
 
 async function fetchWithTimeout(
@@ -547,5 +634,201 @@ export async function fetchLiveTable(
     return { ok: true, table: parsed };
   } catch {
     return { ok: false, table: null };
+  }
+}
+
+export async function syncUpsertTableReview(
+  code: string,
+  review: TableReview
+): Promise<boolean> {
+  const safeCode = sanitizeRtdbKey(code);
+  const safeGuestId = sanitizeRtdbKey(review.guestId);
+  if (!safeCode || !safeGuestId || typeof fetch !== 'function') return false;
+  try {
+    const payload: TableReview = {
+      guestId: review.guestId,
+      guestName: review.guestName,
+      rating: review.rating,
+      tags: [...review.tags],
+      isDetractor: Boolean(review.isDetractor),
+      paidAmount: Number(review.paidAmount) || 0,
+      couponCode: review.couponCode,
+      discountPercent: Number(review.discountPercent) || 0,
+      maxDiscountCap: Number(review.maxDiscountCap) || 0,
+      estimatedIncrementalRevenue:
+        Number(review.estimatedIncrementalRevenue) || 0,
+      message: review.message,
+      createdAt: review.createdAt || new Date().toISOString(),
+    };
+    const res = await fetchWithTimeout(
+      `${FIREBASE_DB_URL}/mesas/${encodeURIComponent(safeCode)}/reviewsMap/${encodeURIComponent(safeGuestId)}.json`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncAddVisitHistory(
+  visit: VisitHistoryRecord
+): Promise<boolean> {
+  const safeVisitId = sanitizeRtdbKey(visit.id);
+  if (!safeVisitId || typeof fetch !== 'function') return false;
+  try {
+    const payload: VisitHistoryRecord = {
+      ...visit,
+      guestName: visit.guestName?.trim() || 'Você',
+      createdAt: visit.createdAt || new Date().toISOString(),
+    };
+    const res = await fetchWithTimeout(
+      `${FIREBASE_DB_URL}/historico/${encodeURIComponent(safeVisitId)}.json`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export function getVisitTimestampMs(visit: VisitHistoryRecord): number {
+  if (visit.createdAt) {
+    const parsed = Date.parse(visit.createdAt);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  const match = visit.id.match(/(\d{12,14})/);
+  if (match) {
+    const num = Number(match[1]);
+    if (Number.isFinite(num)) return num;
+  }
+  return 0;
+}
+
+export function parseCloudVisitHistory(raw: unknown): VisitHistoryRecord[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const entries = Array.isArray(raw)
+    ? raw
+    : Object.values(raw as Record<string, unknown>);
+
+  const parsed: VisitHistoryRecord[] = [];
+  for (const entry of entries) {
+    if (!entry || typeof entry !== 'object') continue;
+    const v = entry as Record<string, unknown>;
+    const id = typeof v.id === 'string' ? v.id.trim() : '';
+    const restaurantName =
+      typeof v.restaurantName === 'string' ? v.restaurantName.trim() : '';
+    if (!id || !restaurantName) continue;
+
+    parsed.push({
+      id,
+      restaurantId:
+        typeof v.restaurantId === 'string' ? v.restaurantId.trim() : '',
+      restaurantName,
+      neighborhood:
+        typeof v.neighborhood === 'string' ? v.neighborhood.trim() : '',
+      reservationCode:
+        typeof v.reservationCode === 'string' ? v.reservationCode.trim() : '',
+      guestName:
+        typeof v.guestName === 'string' && v.guestName.trim()
+          ? v.guestName.trim()
+          : 'Você',
+      date: typeof v.date === 'string' ? v.date.trim() : '',
+      createdAt:
+        typeof v.createdAt === 'string' && v.createdAt.trim()
+          ? v.createdAt.trim()
+          : undefined,
+      rating: Math.max(1, Math.min(5, Math.round(Number(v.rating) || 5))),
+      feedbackTags: Array.isArray(v.feedbackTags)
+        ? v.feedbackTags.filter((t): t is string => typeof t === 'string')
+        : [],
+      baseTicket: Math.max(0, Number(v.baseTicket) || 0),
+      aiUpsellAmount: Math.max(0, Number(v.aiUpsellAmount) || 0),
+      finalTicket: Math.max(0, Number(v.finalTicket) || 0),
+      aiUpsellPercent: Math.max(0, Number(v.aiUpsellPercent) || 0),
+      itemsCount: Math.max(0, Math.round(Number(v.itemsCount) || 0)),
+      couponCode:
+        typeof v.couponCode === 'string' ? v.couponCode.trim() : '',
+      discountPercent: Math.max(0, Number(v.discountPercent) || 0),
+      maxCap: Math.max(0, Number(v.maxCap) || 0),
+    });
+  }
+
+  parsed.sort((a, b) => {
+    const diff = getVisitTimestampMs(b) - getVisitTimestampMs(a);
+    if (diff !== 0) return diff;
+    return b.id.localeCompare(a.id);
+  });
+
+  return parsed;
+}
+
+export function mergeVisitHistory(
+  cloudVisits: VisitHistoryRecord[],
+  localVisits: VisitHistoryRecord[],
+  limit = 20
+): VisitHistoryRecord[] {
+  const byId = new Map<string, VisitHistoryRecord>();
+  const seenComposite = new Set<string>();
+
+  const register = (visit: VisitHistoryRecord) => {
+    const composite =
+      visit.reservationCode && visit.couponCode
+        ? `${visit.reservationCode}|${(visit.guestName || 'Você').trim().toLowerCase()}|${visit.couponCode}`
+        : '';
+    if (byId.has(visit.id)) return;
+    if (composite && seenComposite.has(composite)) return;
+    byId.set(visit.id, visit);
+    if (composite) seenComposite.add(composite);
+  };
+
+  // Prefer cloud records first (canonical cross-device state), then merge local offline entries
+  for (const v of cloudVisits) register(v);
+  for (const v of localVisits) register(v);
+
+  return Array.from(byId.values())
+    .sort((a, b) => {
+      const diff = getVisitTimestampMs(b) - getVisitTimestampMs(a);
+      if (diff !== 0) return diff;
+      return b.id.localeCompare(a.id);
+    })
+    .slice(0, limit);
+}
+
+export interface FetchVisitHistoryResult {
+  ok: boolean;
+  visits: VisitHistoryRecord[];
+}
+
+export async function fetchVisitHistory(): Promise<FetchVisitHistoryResult> {
+  if (typeof fetch !== 'function') {
+    return { ok: false, visits: [] };
+  }
+  try {
+    const res = await fetchWithTimeout(`${FIREBASE_DB_URL}/historico.json`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      return { ok: false, visits: [] };
+    }
+    const data = (await res.json()) as unknown;
+    if (data === null || data === undefined) {
+      return { ok: true, visits: [] };
+    }
+    const visits = parseCloudVisitHistory(data).slice(0, 20);
+    return { ok: true, visits };
+  } catch {
+    return { ok: false, visits: [] };
   }
 }

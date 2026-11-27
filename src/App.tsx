@@ -25,6 +25,7 @@ import type {
   Restaurant,
   SavedBenefit,
   TableGuest,
+  TableReview,
   VisitHistoryRecord,
 } from './types/journey.ts';
 import {
@@ -58,12 +59,18 @@ import {
   buildCloudTablePayload,
   computeTableSyncSignature,
   fetchLiveTable,
+  fetchVisitHistory,
   getCloudOrderItemKey,
+  getVisitTimestampMs,
+  mergeVisitHistory,
+  sanitizeRtdbKey,
+  syncAddVisitHistory,
   syncCreateOrUpdateTable,
   syncRemoveGuest,
   syncRemoveItem,
   syncUpsertGuest,
   syncUpsertItem,
+  syncUpsertTableReview,
 } from './services/tableSync.ts';
 
 function clearMesaQueryParam(): void {
@@ -127,6 +134,7 @@ export default function App() {
   journeyRef.current = journey;
   const pendingCloudWritesRef = useRef(0);
   const lastLocalMutationSeqRef = useRef(0);
+  const clearedHistoryBeforeMsRef = useRef(0);
   const nameSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
     new Map()
   );
@@ -190,6 +198,7 @@ export default function App() {
             ...prev,
             reservation: cloudRes.table!.reservation,
             orderItems: cloudRes.table!.tableItems,
+            tableReviews: cloudRes.table!.tableReviews,
             activeAct: 2,
             activeGuestId: cloudRes.table!.guests[0]?.id ?? 'host',
             payFullTable: false,
@@ -243,6 +252,7 @@ export default function App() {
         ...prev,
         reservation: finalReservation,
         orderItems: mergedItems,
+        tableReviews: [],
         activeAct: 2,
         activeGuestId: mergedGuests[0]?.id ?? 'host',
         payFullTable: false,
@@ -257,7 +267,7 @@ export default function App() {
       void runCloudWrite(() =>
         syncCreateOrUpdateTable(
           finalReservation.code,
-          buildCloudTablePayload(finalReservation, mergedItems)
+          buildCloudTablePayload(finalReservation, mergedItems, [])
         )
       );
     };
@@ -318,11 +328,45 @@ export default function App() {
     journey.orderItems,
   ]);
 
-  // Lightweight 2-second cloud polling while active in Act 2 (No Salão) or Act 3 (before coupon generation)
-  const shouldPollCloud =
-    Boolean(activeReservationCode) &&
-    (journey.activeAct === 2 ||
-      (journey.activeAct === 3 && !journey.lastCampaign));
+  const mergeIncomingCloudVisits = useCallback(
+    (cloudVisits: VisitHistoryRecord[]) => {
+      const cutoff = clearedHistoryBeforeMsRef.current;
+      const filteredCloud =
+        cutoff > 0
+          ? cloudVisits.filter((v) => getVisitTimestampMs(v) >= cutoff)
+          : cloudVisits;
+      if (filteredCloud.length === 0) return;
+
+      setJourney((prev) => {
+        const merged = mergeVisitHistory(filteredCloud, prev.visitHistory, 20);
+        const prevSig = prev.visitHistory.map((v) => v.id).join('|');
+        const nextSig = merged.map((v) => v.id).join('|');
+        if (prevSig === nextSig) return prev;
+        return {
+          ...prev,
+          visitHistory: merged,
+        };
+      });
+    },
+    []
+  );
+
+  // Hydrate shared cloud visit history once on mount (graceful localStorage fallback if offline)
+  useEffect(() => {
+    let cancelled = false;
+    const loadInitialHistory = async () => {
+      const res = await fetchVisitHistory();
+      if (cancelled || !res.ok) return;
+      mergeIncomingCloudVisits(res.visits);
+    };
+    void loadInitialHistory();
+    return () => {
+      cancelled = true;
+    };
+  }, [mergeIncomingCloudVisits]);
+
+  // Continuous 2-second cloud polling while any reservation is active (Acts 1, 2 & 3 — including after coupon generation!)
+  const shouldPollCloud = Boolean(activeReservationCode);
 
   useEffect(() => {
     if (!shouldPollCloud || !activeReservationCode) return;
@@ -337,8 +381,15 @@ export default function App() {
       const seqAtStart = lastLocalMutationSeqRef.current;
 
       try {
-        const res = await fetchLiveTable(activeReservationCode);
+        const [res, historyRes] = await Promise.all([
+          fetchLiveTable(activeReservationCode),
+          fetchVisitHistory(),
+        ]);
         if (cancelled) return;
+
+        if (historyRes.ok) {
+          mergeIncomingCloudVisits(historyRes.visits);
+        }
 
         setCloudSyncStatus(res.ok ? 'cloud' : 'local');
         if (!res.ok) return;
@@ -363,7 +414,11 @@ export default function App() {
             void runCloudWrite(() =>
               syncCreateOrUpdateTable(
                 activeReservationCode,
-                buildCloudTablePayload(current.reservation!, current.orderItems)
+                buildCloudTablePayload(
+                  current.reservation!,
+                  current.orderItems,
+                  current.tableReviews
+                )
               )
             );
           }
@@ -372,11 +427,13 @@ export default function App() {
 
         const localSig = computeTableSyncSignature(
           current.reservation.tableGuests,
-          current.orderItems
+          current.orderItems,
+          current.tableReviews
         );
         const remoteSig = computeTableSyncSignature(
           res.table.guests,
-          res.table.tableItems
+          res.table.tableItems,
+          res.table.tableReviews
         );
 
         if (localSig !== remoteSig) {
@@ -404,6 +461,7 @@ export default function App() {
                   : prev.reservation.restrictions,
               },
               orderItems: res.table!.tableItems,
+              tableReviews: res.table!.tableReviews,
               activeGuestId: activeStillExists
                 ? prev.activeGuestId
                 : nextGuests[0].id,
@@ -424,7 +482,7 @@ export default function App() {
       cancelled = true;
       clearInterval(intervalId);
     };
-  }, [shouldPollCloud, activeReservationCode, runCloudWrite]);
+  }, [shouldPollCloud, activeReservationCode, runCloudWrite, mergeIncomingCloudVisits]);
 
   // Sync Tailwind v4 .dark class on <html>
   useEffect(() => {
@@ -679,13 +737,14 @@ export default function App() {
         activeGuestId: 'host',
         payFullTable: false,
         orderItems: [],
+        tableReviews: [],
         sommelierRecommendation: null,
         lastCampaign: null,
       }));
       void runCloudWrite(() =>
         syncCreateOrUpdateTable(
           newReservation.code,
-          buildCloudTablePayload(newReservation, [])
+          buildCloudTablePayload(newReservation, [], [])
         )
       );
     },
@@ -1134,6 +1193,7 @@ export default function App() {
               current.reservation.restrictions
             );
       let finalOrderItems = current.orderItems;
+      let latestRemoteReviews = current.tableReviews;
 
       if (pendingCloudWritesRef.current === 0) {
         const latestCloud = await fetchLiveTable(current.reservation.code);
@@ -1144,6 +1204,9 @@ export default function App() {
           }
           if (latestCloud.table.tableItems.length > 0) {
             finalOrderItems = latestCloud.table.tableItems;
+          }
+          if (latestCloud.table.tableReviews.length > 0) {
+            latestRemoteReviews = latestCloud.table.tableReviews;
           }
         }
       }
@@ -1186,15 +1249,35 @@ export default function App() {
 
       const metrics = calculateOrderMetrics(finalOrderItems);
       const now = new Date();
+      const nowIso = now.toISOString();
       const formattedDate = now.toLocaleDateString('pt-BR', {
         day: '2-digit',
         month: '2-digit',
         hour: '2-digit',
         minute: '2-digit',
       });
+      const evaluatorName =
+        evaluator.name.trim() || (evaluator.isHost ? 'Você' : 'Participante');
+      const roundedSpent = Number(effectiveSpent.toFixed(2));
+
+      const newReview: TableReview = {
+        guestId: evaluator.id,
+        guestName: evaluatorName,
+        rating: current.rating,
+        tags: [...current.feedbackTags],
+        isDetractor: current.rating <= 3,
+        paidAmount: roundedSpent,
+        couponCode: campaign.codigoCupom,
+        discountPercent: campaign.discountPercent,
+        maxDiscountCap: campaign.maxCap,
+        estimatedIncrementalRevenue:
+          campaign.economics.estimatedIncrementalReturn,
+        message: campaign.mensagem,
+        createdAt: nowIso,
+      };
 
       const newBenefit: SavedBenefit = {
-        id: `ben-${Date.now()}`,
+        id: `ben-${now.getTime()}`,
         restaurantId: current.reservation.restaurantId,
         restaurantName: current.reservation.restaurantName,
         codigoCupom: campaign.codigoCupom,
@@ -1206,27 +1289,44 @@ export default function App() {
         janelaEnvio: campaign.janelaEnvio,
         mensagem: campaign.mensagem,
         economics: campaign.economics,
-        createdAt: now.toISOString(),
+        createdAt: nowIso,
       };
 
+      const visitId = `vis-${sanitizeRtdbKey(current.reservation.code)}-${sanitizeRtdbKey(evaluator.id)}-${now.getTime()}`;
       const newVisit: VisitHistoryRecord = {
-        id: `vis-${Date.now()}`,
+        id: visitId,
         restaurantId: current.reservation.restaurantId,
         restaurantName: current.reservation.restaurantName,
         neighborhood: current.reservation.neighborhood,
         reservationCode: current.reservation.code,
+        guestName: evaluatorName,
         date: formattedDate,
+        createdAt: nowIso,
         rating: current.rating,
         feedbackTags: [...current.feedbackTags],
         baseTicket: metrics.baseTicket,
         aiUpsellAmount: metrics.aiUpsellAmount,
-        finalTicket: effectiveSpent,
+        finalTicket: roundedSpent,
         aiUpsellPercent: metrics.aiUpsellPercent,
         itemsCount: metrics.totalItems,
         couponCode: campaign.codigoCupom,
         discountPercent: campaign.discountPercent,
         maxCap: campaign.maxCap,
       };
+
+      const mergedReviews = [
+        ...latestRemoteReviews.filter((r) => r.guestId !== newReview.guestId),
+        newReview,
+      ].sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+
+      const reservationCode = current.reservation.code;
+      await runCloudWrite(async () => {
+        const [revOk, histOk] = await Promise.all([
+          syncUpsertTableReview(reservationCode, newReview),
+          syncAddVisitHistory(newVisit),
+        ]);
+        return revOk && histOk;
+      });
 
       setJourney((prev) => ({
         ...prev,
@@ -1238,14 +1338,23 @@ export default function App() {
             }
           : prev.reservation,
         orderItems: finalOrderItems,
+        tableReviews: mergedReviews,
         lastCampaign: campaign,
         aiSource: source,
         savedBenefits: [newBenefit, ...prev.savedBenefits],
-        visitHistory: [newVisit, ...prev.visitHistory],
+        visitHistory: mergeVisitHistory([newVisit], prev.visitHistory, 20),
       }));
     } finally {
       setIsGeneratingCampaign(false);
     }
+  }, [runCloudWrite]);
+
+  const handleClearVisitHistory = useCallback(() => {
+    clearedHistoryBeforeMsRef.current = Date.now();
+    setJourney((prev) => ({
+      ...prev,
+      visitHistory: [],
+    }));
   }, []);
 
   const handleResetJourney = useCallback(() => {
@@ -1261,6 +1370,7 @@ export default function App() {
 
   const handleClearAll = useCallback(() => {
     lastSommelierKeyRef.current = '';
+    clearedHistoryBeforeMsRef.current = Date.now();
     setSearchError(null);
     setInviteErrorToast(null);
     setSommelierSheetOpen(false);
@@ -1398,6 +1508,7 @@ export default function App() {
                       activeGuestId: 'host',
                       payFullTable: false,
                       orderItems: [],
+                      tableReviews: [],
                       sommelierRecommendation: null,
                       lastCampaign: null,
                     }));
@@ -1493,9 +1604,11 @@ export default function App() {
               payFullTable={journey.payFullTable}
               reservation={journey.reservation}
               orderItems={journey.orderItems}
+              tableReviews={journey.tableReviews}
               lastCampaign={journey.lastCampaign}
               savedBenefits={journey.savedBenefits}
               visitHistory={journey.visitHistory}
+              onClearVisitHistory={handleClearVisitHistory}
             />
           </div>
         </div>
@@ -1527,9 +1640,11 @@ export default function App() {
               payFullTable={journey.payFullTable}
               reservation={journey.reservation}
               orderItems={journey.orderItems}
+              tableReviews={journey.tableReviews}
               lastCampaign={journey.lastCampaign}
               savedBenefits={journey.savedBenefits}
               visitHistory={journey.visitHistory}
+              onClearVisitHistory={handleClearVisitHistory}
               onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
             />
           </div>

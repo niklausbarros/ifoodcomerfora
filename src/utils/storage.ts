@@ -22,6 +22,7 @@ export const DEFAULT_JOURNEY_STATE: PersistedJourneyState = {
   activeGuestId: 'host',
   payFullTable: false,
   orderItems: [],
+  tableReviews: [],
   sommelierRecommendation: null,
   rating: 5,
   feedbackTags: [],
@@ -117,6 +118,10 @@ export function loadJourneyState(): PersistedJourneyState {
       detectedMealIntent: parsed.detectedMealIntent ?? null,
       restrictions: Array.isArray(parsed.restrictions) ? parsed.restrictions : [],
       orderItems: hydratedOrders,
+      tableReviews:
+        validReservation && Array.isArray(parsed.tableReviews)
+          ? parsed.tableReviews
+          : [],
       sommelierRecommendation: validReservation ? parsed.sommelierRecommendation ?? null : null,
       feedbackTags: Array.isArray(parsed.feedbackTags) ? parsed.feedbackTags : [],
       savedBenefits: Array.isArray(parsed.savedBenefits) ? parsed.savedBenefits : [],

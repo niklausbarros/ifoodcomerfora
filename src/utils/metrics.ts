@@ -7,7 +7,9 @@ import type {
   OrderItem,
   OrderMetrics,
   ReturnEconomics,
+  TableEconomicsSummary,
   TableGuest,
+  TableReview,
   TableSplitSummary,
 } from '../types/journey.ts';
 
@@ -324,6 +326,40 @@ export function calculateReturnEconomics(
     maxCouponCost: rule.maxCap,
     expectedDiscountOnReturn,
     estimatedIncrementalReturn,
+  };
+}
+
+export function calculateTableEconomicsSummary(
+  reviews: TableReview[]
+): TableEconomicsSummary {
+  let totalPaidAmount = 0;
+  let totalMaxDiscountCap = 0;
+  let totalEstimatedIncrementalRevenue = 0;
+  let promoterCount = 0;
+  let detractorCount = 0;
+
+  for (const review of reviews) {
+    totalPaidAmount += Math.max(0, Number(review.paidAmount) || 0);
+    totalMaxDiscountCap += Math.max(0, Number(review.maxDiscountCap) || 0);
+    totalEstimatedIncrementalRevenue += Math.max(
+      0,
+      Number(review.estimatedIncrementalRevenue) || 0
+    );
+    if (review.isDetractor) {
+      detractorCount += 1;
+    } else {
+      promoterCount += 1;
+    }
+  }
+
+  return {
+    totalPaidAmount: Number(totalPaidAmount.toFixed(2)),
+    totalMaxDiscountCap: Number(totalMaxDiscountCap.toFixed(2)),
+    totalEstimatedIncrementalRevenue: Number(
+      totalEstimatedIncrementalRevenue.toFixed(2)
+    ),
+    promoterCount,
+    detractorCount,
   };
 }
 

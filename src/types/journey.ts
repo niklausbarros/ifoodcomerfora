@@ -214,13 +214,38 @@ export interface SavedBenefit {
   createdAt: string;
 }
 
+export interface TableReview {
+  guestId: string;
+  guestName: string;
+  rating: number;
+  tags: string[];
+  isDetractor: boolean;
+  paidAmount: number;
+  couponCode: string;
+  discountPercent: number;
+  maxDiscountCap: number;
+  estimatedIncrementalRevenue: number;
+  message: string;
+  createdAt: string;
+}
+
+export interface TableEconomicsSummary {
+  totalPaidAmount: number;
+  totalMaxDiscountCap: number;
+  totalEstimatedIncrementalRevenue: number;
+  promoterCount: number;
+  detractorCount: number;
+}
+
 export interface VisitHistoryRecord {
   id: string;
   restaurantId: string;
   restaurantName: string;
   neighborhood: string;
   reservationCode: string;
+  guestName?: string;
   date: string;
+  createdAt?: string;
   rating: number;
   feedbackTags: string[];
   baseTicket: number;
@@ -256,6 +281,7 @@ export interface PersistedJourneyState {
   activeGuestId: string;
   payFullTable: boolean;
   orderItems: OrderItem[];
+  tableReviews: TableReview[];
   sommelierRecommendation: SommelierRecommendation | null;
   rating: number;
   feedbackTags: string[];

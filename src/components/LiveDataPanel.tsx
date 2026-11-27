@@ -13,6 +13,7 @@ import {
   Calculator,
   Users,
   Share2,
+  Trash2,
 } from 'lucide-react';
 import type {
   AiSource,
@@ -22,10 +23,12 @@ import type {
   OrderItem,
   Reservation,
   SavedBenefit,
+  TableReview,
   VisitHistoryRecord,
 } from '../types/journey.ts';
 import {
   calculateOrderMetrics,
+  calculateTableEconomicsSummary,
   calculateTableSplit,
   formatBRL,
 } from '../utils/metrics.ts';
@@ -37,9 +40,11 @@ interface LiveDataPanelProps {
   payFullTable?: boolean;
   reservation: Reservation | null;
   orderItems: OrderItem[];
+  tableReviews: TableReview[];
   lastCampaign: CrmCampaign | null;
   savedBenefits: SavedBenefit[];
   visitHistory: VisitHistoryRecord[];
+  onClearVisitHistory?: () => void;
   onCloseMobileDrawer?: () => void;
 }
 
@@ -50,9 +55,11 @@ export function LiveDataPanel({
   payFullTable = false,
   reservation,
   orderItems,
+  tableReviews,
   lastCampaign,
   savedBenefits,
   visitHistory,
+  onClearVisitHistory,
   onCloseMobileDrawer,
 }: LiveDataPanelProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -68,6 +75,13 @@ export function LiveDataPanel({
   const split = useMemo(
     () => (isCollaborative ? calculateTableSplit(orderItems, tableGuests) : null),
     [isCollaborative, orderItems, tableGuests]
+  );
+  const tableEconomics = useMemo(
+    () =>
+      tableReviews.length > 0
+        ? calculateTableEconomicsSummary(tableReviews)
+        : null,
+    [tableReviews]
   );
 
   const baseRatio =
@@ -103,7 +117,7 @@ export function LiveDataPanel({
             Painel de Dados &amp; Métricas ao Vivo
           </h2>
           <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] mt-0.5">
-            Persistência em tempo real (localStorage) e impacto de negócio
+            Sincronização na nuvem + localStorage e impacto de negócio
           </p>
         </div>
         <div className="flex items-center gap-2 shrink-0">
@@ -345,8 +359,161 @@ export function LiveDataPanel({
         </div>
       </div>
 
-      {/* 3. Business Return Economics (Gasto Hoje vs Custo Máximo do Cupom vs Receita Incremental Estimada) */}
-      {activeEconomics && (
+      {/* 3. Synced Table Reviews & Consolidated Coupon Economics */}
+      {tableReviews.length > 0 && tableEconomics ? (
+        <div
+          data-testid="coupon-business-economics"
+          className="rounded-2xl border border-[#EA1D2C]/30 bg-white dark:bg-[#18181B] p-4 space-y-3.5 transition-colors duration-500"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+              <Calculator className="w-4 h-4 text-[#EA1D2C] shrink-0" aria-hidden="true" />
+              <span>Avaliações &amp; Viabilidade dos Cupons da Mesa</span>
+            </h3>
+            <span className="text-[11px] font-semibold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums shrink-0">
+              {tableReviews.length}{' '}
+              {tableReviews.length === 1 ? 'avaliação' : 'avaliações'}
+            </span>
+          </div>
+
+          <ul
+            data-testid="table-reviews-list"
+            className="space-y-2.5"
+          >
+            {tableReviews.map((review) => {
+              const copyKey = `rev-${review.guestId}`;
+              return (
+                <li
+                  key={review.guestId}
+                  data-testid={`table-review-${review.guestId}`}
+                  className={`p-3 rounded-xl border space-y-2 ${
+                    review.isDetractor
+                      ? 'border-rose-200 dark:border-rose-900/60 bg-rose-50/50 dark:bg-rose-950/20'
+                      : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F]'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <span className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                      {review.guestName} — {review.rating}★{' '}
+                      <span
+                        className={
+                          review.isDetractor
+                            ? 'text-rose-700 dark:text-rose-400'
+                            : 'text-emerald-700 dark:text-emerald-400'
+                        }
+                      >
+                        ({review.isDetractor ? 'Detrator' : 'Promotor'})
+                      </span>{' '}
+                      · <span className="tabular-nums">{review.discountPercent}% OFF</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleCopy(copyKey, review.couponCode)}
+                      className="inline-flex items-center gap-1 text-[11px] font-bold text-[#EA1D2C] hover:underline cursor-pointer tabular-nums shrink-0"
+                    >
+                      <span>Cód: {review.couponCode}</span>
+                      {copiedId === copyKey ? (
+                        <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
+                      ) : (
+                        <Copy className="w-3 h-3" aria-hidden="true" />
+                      )}
+                    </button>
+                  </div>
+
+                  {review.tags.length > 0 && (
+                    <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
+                      {review.tags.join(' · ')}
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-3 gap-2 text-[11px] tabular-nums">
+                    <div>
+                      <span className="text-[#6B7280] dark:text-[#A1A1AA] block">
+                        Gasto
+                      </span>
+                      <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
+                        {formatBRL(review.paidAmount)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-amber-800 dark:text-amber-300 block">
+                        Custo máx.
+                      </span>
+                      <strong className="text-amber-800 dark:text-amber-300">
+                        -{formatBRL(review.maxDiscountCap)}
+                      </strong>
+                    </div>
+                    <div>
+                      <span className="text-emerald-800 dark:text-emerald-300 block">
+                        Retorno est.
+                      </span>
+                      <strong className="text-emerald-700 dark:text-emerald-400">
+                        +{formatBRL(review.estimatedIncrementalRevenue)}
+                      </strong>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+
+          {/* Consolidated Table Summary */}
+          <div
+            data-testid="table-economics-consolidated"
+            className="pt-3 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-2"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                Consolidado da Mesa
+              </span>
+              <span className="text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                {tableEconomics.promoterCount} promotor
+                {tableEconomics.promoterCount === 1 ? '' : 'es'} ·{' '}
+                {tableEconomics.detractorCount} detrator
+                {tableEconomics.detractorCount === 1 ? '' : 'es'}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-3 gap-2.5">
+              <div className="p-2.5 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F]">
+                <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
+                  Total Gasto na Mesa
+                </p>
+                <p
+                  data-testid="consolidated-total-paid"
+                  className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums mt-0.5"
+                >
+                  {formatBRL(tableEconomics.totalPaidAmount)}
+                </p>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/25">
+                <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                  Custo Máx. Cupons
+                </p>
+                <p
+                  data-testid="consolidated-max-cap"
+                  className="font-display text-sm font-bold text-amber-800 dark:text-amber-300 tabular-nums mt-0.5"
+                >
+                  -{formatBRL(tableEconomics.totalMaxDiscountCap)}
+                </p>
+              </div>
+
+              <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25">
+                <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                  Retorno Incremental
+                </p>
+                <p
+                  data-testid="consolidated-incremental-return"
+                  className="font-display text-sm font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums mt-0.5"
+                >
+                  +{formatBRL(tableEconomics.totalEstimatedIncrementalRevenue)}
+                </p>
+              </div>
+            </div>
+          </div>
+        </div>
+      ) : activeEconomics ? (
         <div
           data-testid="coupon-business-economics"
           className="rounded-2xl border border-[#EA1D2C]/30 bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
@@ -399,7 +566,7 @@ export function LiveDataPanel({
             , gerando retorno líquido positivo para o restaurante.
           </p>
         </div>
-      )}
+      ) : null}
 
       {/* 4. Giftback Benefits Wallet */}
       <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500">
@@ -466,53 +633,88 @@ export function LiveDataPanel({
         )}
       </div>
 
-      {/* 5. Visit History */}
+      {/* 5. Visit History (Cloud Synced) */}
       <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500">
-        <div className="flex items-center justify-between">
-          <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
-            <History className="w-4 h-4 text-[#EA1D2C]" aria-hidden="true" />
-            <span>Histórico de visitas</span>
-          </h3>
-          <span className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
-            {visitHistory.length}
-          </span>
+        <div className="flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2 min-w-0">
+            <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+              <History className="w-4 h-4 text-[#EA1D2C] shrink-0" aria-hidden="true" />
+              <span>Histórico de visitas</span>
+            </h3>
+            <span className="text-[11px] font-semibold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+              ({visitHistory.length})
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            {visitHistory.length > 0 && onClearVisitHistory && (
+              <button
+                type="button"
+                data-testid="clear-visit-history-button"
+                onClick={onClearVisitHistory}
+                className="inline-flex items-center gap-1 text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#EA1D2C] transition-colors cursor-pointer"
+              >
+                <Trash2 className="w-3 h-3" aria-hidden="true" />
+                <span>Limpar histórico</span>
+              </button>
+            )}
+          </div>
         </div>
 
         {visitHistory.length === 0 ? (
-          <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
-            Suas visitas concluídas ficam gravadas aqui mesmo após recarregar a página.
+          <p
+            data-testid="visit-history-empty"
+            className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed"
+          >
+            As avaliações e cupons gerados pela mesa aparecem aqui sincronizados em tempo real.
           </p>
         ) : (
           <ul
             className="divide-y divide-[#E8E6E1] dark:divide-[#27272A]"
             data-testid="visit-history-list"
           >
-            {visitHistory.map((visit) => (
-              <li key={visit.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="font-display text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
-                    {visit.restaurantName}
-                  </span>
-                  <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums shrink-0">
-                    <Star className="w-3 h-3 fill-amber-400 text-amber-400" aria-hidden="true" />
-                    <span>{visit.rating}.0</span>
-                  </span>
-                </div>
-                <div className="flex items-center justify-between text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
-                  <span>
-                    {visit.date} · {visit.itemsCount} itens
-                  </span>
-                  <span>
-                    {formatBRL(visit.finalTicket)}
-                    {visit.aiUpsellPercent > 0 && (
-                      <strong className="text-emerald-700 dark:text-emerald-400 ml-1">
-                        (+{visit.aiUpsellPercent}% IA)
-                      </strong>
-                    )}
-                  </span>
-                </div>
-              </li>
-            ))}
+            {visitHistory.map((visit) => {
+              const evaluatorLabel = visit.guestName?.trim() || 'Você';
+              return (
+                <li
+                  key={visit.id}
+                  data-testid="visit-history-item"
+                  className="py-2.5 first:pt-0 last:pb-0 space-y-1"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-display text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
+                      {visit.restaurantName} • {evaluatorLabel}
+                    </span>
+                    <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums shrink-0">
+                      <span className="inline-flex items-center gap-0.5">
+                        <Star className="w-3 h-3 fill-amber-400 text-amber-400" aria-hidden="true" />
+                        <span>{visit.rating}★</span>
+                      </span>
+                      {visit.couponCode && (
+                        <span className="text-[11px] font-bold text-[#EA1D2C]">
+                          • {visit.couponCode}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums gap-2">
+                    <span className="truncate">
+                      {visit.date}
+                      {visit.neighborhood ? ` · ${visit.neighborhood}` : ''}
+                      {visit.discountPercent > 0 ? ` · ${visit.discountPercent}% OFF` : ''}
+                    </span>
+                    <span className="shrink-0">
+                      {formatBRL(visit.finalTicket)}
+                      {visit.aiUpsellPercent > 0 && (
+                        <strong className="text-emerald-700 dark:text-emerald-400 ml-1">
+                          (+{visit.aiUpsellPercent}% IA)
+                        </strong>
+                      )}
+                    </span>
+                  </div>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>

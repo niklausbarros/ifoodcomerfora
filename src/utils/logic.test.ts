@@ -39,6 +39,7 @@ import {
   calculateCouponRule,
   calculateOrderMetrics,
   calculateReturnEconomics,
+  calculateTableEconomicsSummary,
   calculateTableSplit,
   formatBRL,
   generateReservationCode,
@@ -82,7 +83,9 @@ import {
   computeTableSyncSignature,
   FIREBASE_DB_URL,
   getCloudOrderItemKey,
+  mergeVisitHistory,
   parseCloudTablePayload,
+  parseCloudVisitHistory,
   sanitizeRtdbKey,
 } from '../services/tableSync.ts';
 
@@ -1276,6 +1279,148 @@ test('GPS & Active Location: nearest neighborhood + 45km SP check, live filter, 
   const sanitized = sanitizeJourneyStateForStorage(gpsState);
   assert.equal(sanitized.detectedLocation, null);
 });
+
+test('20. Cloud table reviews, consolidated table economics, and visit history merge/dedup', () => {
+  const sampleRestaurant = RESTAURANTS[0];
+  const hostReview = {
+    guestId: 'host',
+    guestName: 'Você',
+    rating: 5,
+    tags: ['Atendimento rápido', 'Comida incrível'],
+    isDetractor: false,
+    paidAmount: 145,
+    couponCode: 'VOLTE12',
+    discountPercent: 12,
+    maxDiscountCap: 35,
+    estimatedIncrementalRevenue: 127.6,
+    message: 'Obrigado pela visita!',
+    createdAt: '2026-11-27T18:00:00.000Z',
+  };
+  const guestReview = {
+    guestId: 'guest-2',
+    guestName: 'Emanuel',
+    rating: 2,
+    tags: ['Demorou muito'],
+    isDetractor: true,
+    paidAmount: 95,
+    couponCode: 'VOLTA64',
+    discountPercent: 20,
+    maxDiscountCap: 40,
+    estimatedIncrementalRevenue: 76,
+    message: 'Sentimos muito pela demora.',
+    createdAt: '2026-11-27T18:01:30.000Z',
+  };
+
+  // 1. Payload roundtrip with reviewsMap preserves both reviews sorted ascending by createdAt
+  const baseRes = {
+    code: 'IFD-9123',
+    restaurantId: sampleRestaurant.id,
+    restaurantName: sampleRestaurant.name,
+    neighborhood: sampleRestaurant.neighborhood,
+    cuisine: sampleRestaurant.cuisine,
+    dateIso: '2026-11-27',
+    dateLabel: 'Hoje, 27/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 2,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: { badge: 'Benefício', rule: 'Regra' },
+    restrictions: [],
+    tableGuests: [
+      { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+      { id: 'guest-2', name: 'Emanuel', isHost: false, restrictions: [] },
+    ],
+    createdAt: '2026-11-27T17:30:00.000Z',
+  };
+
+  const payload = buildCloudTablePayload(baseRes, [], [guestReview, hostReview]);
+  assert.ok(payload.reviewsMap?.host);
+  assert.ok(payload.reviewsMap?.['guest-2']);
+
+  const parsed = parseCloudTablePayload(payload);
+  assert.ok(parsed);
+  assert.equal(parsed!.tableReviews.length, 2);
+  assert.equal(parsed!.tableReviews[0].guestId, 'host');
+  assert.equal(parsed!.tableReviews[1].guestId, 'guest-2');
+  assert.equal(parsed!.tableReviews[1].isDetractor, true);
+  assert.equal(parsed!.tableReviews[1].couponCode, 'VOLTA64');
+
+  // 2. computeTableSyncSignature detects newly added remote reviews
+  const sigOneReview = computeTableSyncSignature(baseRes.tableGuests, [], [hostReview]);
+  const sigTwoReviews = computeTableSyncSignature(
+    baseRes.tableGuests,
+    [],
+    [hostReview, guestReview]
+  );
+  assert.notEqual(sigOneReview, sigTwoReviews);
+
+  // 3. calculateTableEconomicsSummary sums promoter + detractor reviews accurately
+  const summary = calculateTableEconomicsSummary([hostReview, guestReview]);
+  assert.equal(summary.totalPaidAmount, 240);
+  assert.equal(summary.totalMaxDiscountCap, 75);
+  assert.equal(summary.totalEstimatedIncrementalRevenue, 203.6);
+  assert.equal(summary.promoterCount, 1);
+  assert.equal(summary.detractorCount, 1);
+
+  // 4. parseCloudVisitHistory & mergeVisitHistory sort newest-first, deduplicate, and cap at 20
+  const rawCloudHistory: Record<string, unknown> = {};
+  for (let i = 1; i <= 24; i++) {
+    const iso = new Date(Date.UTC(2026, 10, 27, 12, i, 0)).toISOString();
+    rawCloudHistory[`vis-cloud-${i}`] = {
+      id: `vis-cloud-${i}`,
+      restaurantId: sampleRestaurant.id,
+      restaurantName: sampleRestaurant.name,
+      neighborhood: sampleRestaurant.neighborhood,
+      reservationCode: `IFD-${1000 + i}`,
+      guestName: i === 24 ? 'Emanuel' : 'Você',
+      date: `27/11 12:${String(i).padStart(2, '0')}`,
+      createdAt: iso,
+      rating: i === 24 ? 2 : 5,
+      feedbackTags: [],
+      baseTicket: 100,
+      aiUpsellAmount: 20,
+      finalTicket: 120,
+      aiUpsellPercent: 20,
+      itemsCount: 2,
+      couponCode: `CUPOM${i}`,
+      discountPercent: i === 24 ? 20 : 12,
+      maxCap: i === 24 ? 40 : 35,
+    };
+  }
+
+  const parsedCloudVisits = parseCloudVisitHistory(rawCloudHistory);
+  assert.equal(parsedCloudVisits.length, 24);
+  assert.equal(parsedCloudVisits[0].id, 'vis-cloud-24');
+  assert.equal(parsedCloudVisits[0].guestName, 'Emanuel');
+
+  // Local duplicate (same reservationCode + guestName + couponCode) + one brand-new offline entry
+  const localVisits = [
+    {
+      ...parsedCloudVisits[0],
+      id: 'vis-local-dup',
+    },
+    {
+      ...parsedCloudVisits[1],
+      id: 'vis-local-newest',
+      reservationCode: 'IFD-9999',
+      guestName: 'Ana',
+      couponCode: 'LOCAL99',
+      createdAt: new Date(Date.UTC(2026, 10, 27, 13, 0, 0)).toISOString(),
+    },
+  ];
+
+  const merged = mergeVisitHistory(parsedCloudVisits, localVisits, 20);
+  assert.equal(merged.length, 20);
+  assert.equal(merged[0].id, 'vis-local-newest');
+  assert.equal(merged[1].id, 'vis-cloud-24');
+  assert.equal(
+    merged.filter((v) => v.couponCode === 'CUPOM24').length,
+    1,
+    'Duplicate visit by reservationCode + guestName + couponCode must be deduplicated'
+  );
+});
+
 
 
 
