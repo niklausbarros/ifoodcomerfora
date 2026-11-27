@@ -28,6 +28,7 @@ import type {
   Reservation,
   SommelierRecommendation,
   TableGuest,
+  TablePaymentRecord,
 } from '../types/journey.ts';
 import { getItemRestrictionViolations } from '../utils/dietary.ts';
 import {
@@ -37,6 +38,7 @@ import {
   getGuestDisplayLabel,
   getGuestDisplayLabelById,
   getGuestInitials,
+  getPaymentMethodLabel,
 } from '../utils/metrics.ts';
 import { SommelierSheet } from './SommelierSheet.tsx';
 import { TableInvitePanel } from './TableInvitePanel.tsx';
@@ -70,6 +72,7 @@ interface Act2InHallProps {
   joinedGuestNotice: string | null;
   onDismissJoinedGuestNotice: () => void;
   cloudSyncStatus: CloudSyncStatus;
+  tablePayments: TablePaymentRecord[];
   onProceedToCheckout: () => void;
 }
 
@@ -103,6 +106,7 @@ export function Act2InHall({
   joinedGuestNotice,
   onDismissJoinedGuestNotice,
   cloudSyncStatus,
+  tablePayments,
   onProceedToCheckout,
 }: Act2InHallProps) {
   const [activeCategory, setActiveCategory] = useState<MenuCategory>('Destaque');
@@ -245,14 +249,55 @@ export function Act2InHall({
     return labels;
   };
 
+  const fullPayment = useMemo(
+    () => tablePayments.find((p) => p.scope === 'full') ?? null,
+    [tablePayments]
+  );
+  const isTablePaidLocked = Boolean(fullPayment);
+
   const showFloatingSommelierPill =
-    !sommelierSheetOpen && (Boolean(sommelierRecommendation) || isLoadingSommelier);
+    !isTablePaidLocked &&
+    !sommelierSheetOpen &&
+    (Boolean(sommelierRecommendation) || isLoadingSommelier);
 
   return (
     <section
       aria-label="No Salão e Cardápio da Mesa"
       className="flex flex-col min-h-full"
     >
+      {/* Fixed/Sticky Top Banner when Host or another guest already paid the full table */}
+      {fullPayment && (
+        <div
+          role="status"
+          data-testid="act2-table-paid-banner"
+          className="sticky top-0 z-30 border-b border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/95 dark:bg-emerald-950/95 backdrop-blur-md px-4 py-3 space-y-2.5 shadow-sm"
+        >
+          <div className="flex items-start gap-2.5">
+            <CheckCircle2
+              className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5"
+              aria-hidden="true"
+            />
+            <div className="min-w-0 flex-1">
+              <p className="font-display text-sm font-bold text-emerald-900 dark:text-emerald-100 leading-snug">
+                A conta da mesa já foi paga por {fullPayment.payerName}!
+              </p>
+              <p className="text-xs text-emerald-800 dark:text-emerald-300 mt-0.5 tabular-nums">
+                {formatBRL(fullPayment.amount)} via {getPaymentMethodLabel(fullPayment.method)} · Novos itens bloqueados na comanda.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            data-testid="act2-go-rate-btn"
+            onClick={onProceedToCheckout}
+            className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <span>Avaliar e pegar meu cupom</span>
+            <ArrowRight className="w-4 h-4" aria-hidden="true" />
+          </button>
+        </div>
+      )}
+
       <div className="p-4 pb-36 space-y-4 flex-1">
         {/* Subtle Onboarding Confirmation Banner when entering via ?mesa= link */}
         {joinedGuestNotice && (
@@ -620,7 +665,7 @@ export function Act2InHall({
                         <p className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums">
                           {formatBRL(item.price)}
                         </p>
-                        {isShareFriendly && (
+                        {isShareFriendly && !isTablePaidLocked && (
                           <button
                             type="button"
                             onClick={() => onAddItem(item, false, true)}
@@ -635,15 +680,16 @@ export function Act2InHall({
                       </div>
                     </div>
 
-                    {/* Quantity Controls (>= 40px tap targets) */}
+                    {/* Quantity Controls (>= 40px tap targets, locked when full table is paid) */}
                     <div className="shrink-0 flex items-center gap-1.5 self-center">
                       {qty > 0 ? (
                         <div className="flex items-center rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F]">
                           <button
                             type="button"
+                            disabled={isTablePaidLocked}
                             onClick={() => onDecrementItem(item.id)}
                             aria-label={`Remover uma unidade de ${item.name}`}
-                            className="w-10 h-10 flex items-center justify-center text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] transition-colors cursor-pointer"
+                            className="w-10 h-10 flex items-center justify-center text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] disabled:opacity-40 disabled:cursor-not-allowed transition-colors cursor-pointer"
                           >
                             <Minus className="w-4 h-4" />
                           </button>
@@ -655,9 +701,10 @@ export function Act2InHall({
                           </span>
                           <button
                             type="button"
+                            disabled={isTablePaidLocked}
                             onClick={() => onAddItem(item, false, false)}
                             aria-label={`Adicionar mais uma unidade de ${item.name}`}
-                            className="w-10 h-10 flex items-center justify-center text-[#EA1D2C] hover:bg-[#EA1D2C]/10 rounded-r-xl transition-colors cursor-pointer"
+                            className="w-10 h-10 flex items-center justify-center text-[#EA1D2C] hover:bg-[#EA1D2C]/10 disabled:opacity-40 disabled:cursor-not-allowed rounded-r-xl transition-colors cursor-pointer"
                           >
                             <Plus className="w-4 h-4" />
                           </button>
@@ -665,12 +712,13 @@ export function Act2InHall({
                       ) : (
                         <button
                           type="button"
+                          disabled={isTablePaidLocked}
                           onClick={() => onAddItem(item, false, false)}
                           aria-label={`Adicionar ${item.name} para ${activeGuestLabel}`}
-                          className="h-11 px-3.5 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C] text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                          className="h-11 px-3.5 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C] disabled:opacity-45 disabled:cursor-not-allowed disabled:hover:border-[#E8E6E1] text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
                         >
                           <Plus className="w-3.5 h-3.5" aria-hidden="true" />
-                          <span>Pedir</span>
+                          <span>{isTablePaidLocked ? 'Encerrada' : 'Pedir'}</span>
                         </button>
                       )}
                     </div>
@@ -760,13 +808,15 @@ export function Act2InHall({
                         </span>
                       </div>
                       <div className="flex items-center gap-2 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => onToggleShareItem(index)}
-                          className="text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#EA1D2C] underline cursor-pointer whitespace-nowrap"
-                        >
-                          {orderItem.sharedWithTable ? 'Individual' : 'Dividir'}
-                        </button>
+                        {!isTablePaidLocked && (
+                          <button
+                            type="button"
+                            onClick={() => onToggleShareItem(index)}
+                            className="text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#EA1D2C] underline cursor-pointer whitespace-nowrap"
+                          >
+                            {orderItem.sharedWithTable ? 'Individual' : 'Dividir'}
+                          </button>
+                        )}
                         <span className="font-semibold tabular-nums text-[#1A1A1A] dark:text-[#F4F4F5]">
                           {formatBRL(orderItem.price * orderItem.quantity)}
                         </span>
@@ -884,11 +934,15 @@ export function Act2InHall({
             </div>
             <button
               type="button"
-              disabled={metrics.totalItems === 0}
+              disabled={!isTablePaidLocked && metrics.totalItems === 0}
               onClick={onProceedToCheckout}
-              className="h-12 px-5 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-semibold text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              className={`h-12 px-5 rounded-xl text-white font-display font-semibold text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+                isTablePaidLocked
+                  ? 'bg-emerald-600 hover:bg-emerald-700'
+                  : 'bg-[#EA1D2C] hover:bg-[#C81522]'
+              }`}
             >
-              <span>Fechar conta</span>
+              <span>{isTablePaidLocked ? 'Avaliar e cupom' : 'Fechar conta'}</span>
               <ArrowRight className="w-4 h-4" aria-hidden="true" />
             </button>
           </div>

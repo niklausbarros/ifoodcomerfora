@@ -41,13 +41,16 @@ import {
   calculateReturnEconomics,
   calculateTableEconomicsSummary,
   calculateTableSplit,
+  computeTablePaymentStatus,
   formatBRL,
   generateReservationCode,
   getCircadianModeFromHour,
   getGuestDisplayLabel,
   getGuestInitials,
+  getPaymentMethodLabel,
   MAX_GUESTS_PER_TABLE,
   removeLastIdleGuest,
+  resolveGuestCouponBasis,
 } from './metrics.ts';
 import {
   buildTableInviteLink,
@@ -1557,6 +1560,202 @@ test('21. Expanded Portuguese companion extraction (levar, niver, surpreender, e
     ['Você', '', '']
   );
 });
+
+test('22. Simulated payments & Firebase paymentsMap sync: partial vs full settlement, covered-guest welcome coupon, and non-doubled table economics', () => {
+  const rest = RESTAURANTS[0];
+  const guests = [
+    { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+    { id: 'guest-2', name: 'Lucas', isHost: false, restrictions: [] },
+  ];
+  const orderItems = [
+    {
+      menuItemId: 1001,
+      name: 'Prato do Host',
+      category: 'Destaque' as const,
+      price: 88,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: 1002,
+      name: 'Prato do Lucas',
+      category: 'Prato' as const,
+      price: 60,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'guest-2',
+      orderedByName: 'Lucas',
+      sharedWithTable: false,
+    },
+  ];
+  const split = calculateTableSplit(orderItems, guests);
+  assert.equal(split.tableTotal, 148);
+  assert.equal(getPaymentMethodLabel('pix'), 'Pix');
+  assert.equal(getPaymentMethodLabel('credit_card'), 'Cartão');
+
+  // 1. Partial individual Pix payment by Você -> Lucas still pending, remaining = R$ 60
+  const hostIndividualPix = {
+    id: 'pay-host-individual',
+    payerGuestId: 'host',
+    payerName: 'Você',
+    scope: 'individual' as const,
+    method: 'pix' as const,
+    amount: 88,
+    paidAt: '2026-11-27T20:00:00.000Z',
+  };
+  const partialStatus = computeTablePaymentStatus([hostIndividualPix], guests, split);
+  assert.equal(partialStatus.isPartiallyPaid, true);
+  assert.equal(partialStatus.isFullySettled, false);
+  assert.equal(partialStatus.fullPayment, null);
+  assert.equal(partialStatus.alreadyPaidByIndividuals, 88);
+  assert.equal(partialStatus.remainingTableAmount, 60);
+  assert.deepEqual(partialStatus.paidGuestIds, ['host']);
+
+  // 2. Full-table Credit Card payment by Você -> closes bill for Lucas automatically
+  const hostFullCard = {
+    id: 'pay-host-full',
+    payerGuestId: 'host',
+    payerName: 'Você',
+    scope: 'full' as const,
+    method: 'credit_card' as const,
+    amount: 148,
+    cardLabel: 'Mastercard •••• 4829',
+    paidAt: '2026-11-27T20:05:00.000Z',
+  };
+  const fullStatus = computeTablePaymentStatus([hostFullCard], guests, split);
+  assert.equal(fullStatus.isFullySettled, true);
+  assert.equal(fullStatus.isPartiallyPaid, false);
+  assert.equal(fullStatus.remainingTableAmount, 0);
+  assert.deepEqual(fullStatus.paidGuestIds, ['host', 'guest-2']);
+
+  // 3. Coupon basis: Você (full payer) gets coupon on R$ 148 (12% OFF, cap R$ 35);
+  //    Lucas (covered by Você) gets welcome/return coupon on R$ 60 (10% OFF, cap R$ 20) with recordedPaidAmount = 0!
+  const hostBasis = resolveGuestCouponBasis({
+    guestId: 'host',
+    rating: 5,
+    individualShare: 88,
+    tableTotal: 148,
+    payFullTableSelected: true,
+    isCollaborative: true,
+    paymentStatus: fullStatus,
+  });
+  assert.equal(hostBasis.couponSpentBasis, 148);
+  assert.equal(hostBasis.recordedPaidAmount, 148);
+  assert.equal(hostBasis.coveredByFullPayer, null);
+  assert.equal(calculateCouponRule(hostBasis.couponSpentBasis, 5).discountPercent, 12);
+
+  const lucasBasisPromoter = resolveGuestCouponBasis({
+    guestId: 'guest-2',
+    rating: 5,
+    individualShare: 60,
+    tableTotal: 148,
+    payFullTableSelected: false,
+    isCollaborative: true,
+    paymentStatus: fullStatus,
+  });
+  assert.equal(lucasBasisPromoter.couponSpentBasis, 60);
+  assert.equal(lucasBasisPromoter.recordedPaidAmount, 0);
+  assert.equal(lucasBasisPromoter.coveredByFullPayer?.payerName, 'Você');
+  assert.equal(calculateCouponRule(lucasBasisPromoter.couponSpentBasis, 5).discountPercent, 10);
+
+  // Zero-share covered guest still gets base welcome tier (10% OFF promoter / 20% OFF detractor)
+  const zeroShareDetractor = resolveGuestCouponBasis({
+    guestId: 'guest-2',
+    rating: 2,
+    individualShare: 0,
+    tableTotal: 148,
+    payFullTableSelected: false,
+    isCollaborative: true,
+    paymentStatus: fullStatus,
+  });
+  assert.equal(zeroShareDetractor.recordedPaidAmount, 0);
+  assert.equal(calculateCouponRule(zeroShareDetractor.couponSpentBasis, 2).discountPercent, 20);
+
+  // 4. Consolidated Table Economics NEVER double-counts when Você pays full table & both evaluate
+  const hostReview = {
+    guestId: 'host',
+    guestName: 'Você',
+    rating: 5,
+    tags: ['Comida deliciosa'],
+    isDetractor: false,
+    paidAmount: 148,
+    couponCode: 'HOST12',
+    discountPercent: 12,
+    maxDiscountCap: 35,
+    estimatedIncrementalRevenue: 130.24,
+    message: 'Obrigado!',
+    createdAt: '2026-11-27T20:06:00.000Z',
+  };
+  const lucasReview = {
+    guestId: 'guest-2',
+    guestName: 'Lucas',
+    rating: 5,
+    tags: ['Ótimo atendimento'],
+    isDetractor: false,
+    paidAmount: 0,
+    couponCode: 'LUCAS10',
+    discountPercent: 10,
+    maxDiscountCap: 20,
+    estimatedIncrementalRevenue: 54,
+    message: 'Volte sempre!',
+    createdAt: '2026-11-27T20:07:00.000Z',
+  };
+  const econSummary = calculateTableEconomicsSummary(
+    [hostReview, lucasReview],
+    split.tableTotal,
+    [hostFullCard]
+  );
+  assert.equal(econSummary.totalPaidAmount, 148);
+  assert.equal(econSummary.totalMaxDiscountCap, 55);
+  assert.equal(econSummary.totalEstimatedIncrementalRevenue, 184.24);
+  assert.equal(econSummary.promoterCount, 2);
+
+  // Even if legacy reviews accidentally summed above tableTotal, Real Table Total prevents double-counting
+  const legacyDoubleReview = { ...lucasReview, paidAmount: 60 };
+  const econSafe = calculateTableEconomicsSummary(
+    [hostReview, legacyDoubleReview],
+    split.tableTotal,
+    [hostFullCard]
+  );
+  assert.equal(econSafe.totalPaidAmount, 148);
+
+  // 5. Firebase RTDB paymentsMap round-trip & sync signature detection
+  const res = {
+    code: 'IFD-8842',
+    restaurantId: rest.id,
+    restaurantName: rest.name,
+    neighborhood: rest.neighborhood,
+    cuisine: rest.cuisine,
+    dateIso: '2026-11-27',
+    dateLabel: 'Hoje, 27/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 2,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: getBookingBenefitForRestaurant(rest, 'jantar'),
+    restrictions: [],
+    tableGuests: guests,
+    createdAt: '2026-11-27T19:00:00.000Z',
+  };
+  const cloudPayload = buildCloudTablePayload(res, orderItems, [hostReview], [hostFullCard]);
+  assert.ok(cloudPayload.paymentsMap?.['pay-host-full']);
+  const parsedCloud = parseCloudTablePayload(cloudPayload);
+  assert.ok(parsedCloud);
+  assert.equal(parsedCloud!.tablePayments.length, 1);
+  assert.equal(parsedCloud!.tablePayments[0].scope, 'full');
+  assert.equal(parsedCloud!.tablePayments[0].method, 'credit_card');
+  assert.equal(parsedCloud!.tablePayments[0].amount, 148);
+  assert.equal(parsedCloud!.tablePayments[0].cardLabel, 'Mastercard •••• 4829');
+
+  const sigBeforePay = computeTableSyncSignature(guests, orderItems, [], []);
+  const sigAfterPay = computeTableSyncSignature(guests, orderItems, [], [hostFullCard]);
+  assert.notEqual(sigBeforePay, sigAfterPay);
+});
+
 
 
 

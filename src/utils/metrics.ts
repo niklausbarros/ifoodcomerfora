@@ -9,6 +9,8 @@ import type {
   ReturnEconomics,
   TableEconomicsSummary,
   TableGuest,
+  TablePaymentMethod,
+  TablePaymentRecord,
   TableReview,
   TableSplitSummary,
 } from '../types/journey.ts';
@@ -331,17 +333,191 @@ export function calculateReturnEconomics(
   };
 }
 
+export interface GuestPaymentStatusRow {
+  guestId: string;
+  name: string;
+  paid: boolean;
+  payment: TablePaymentRecord | null;
+  shareAmount: number;
+}
+
+export interface TablePaymentStatusSummary {
+  fullPayment: TablePaymentRecord | null;
+  paidGuestIds: string[];
+  individualPaymentsByGuestId: Record<string, TablePaymentRecord>;
+  alreadyPaidByIndividuals: number;
+  remainingTableAmount: number;
+  isFullySettled: boolean;
+  isPartiallyPaid: boolean;
+  guestStatuses: GuestPaymentStatusRow[];
+}
+
+export function getPaymentMethodLabel(method: TablePaymentMethod): string {
+  return method === 'pix' ? 'Pix' : 'Cartão';
+}
+
+export function computeTablePaymentStatus(
+  tablePayments: TablePaymentRecord[],
+  tableGuests: TableGuest[],
+  split: TableSplitSummary
+): TablePaymentStatusSummary {
+  const guests: TableGuest[] =
+    tableGuests.length > 0
+      ? tableGuests
+      : [{ id: 'host', name: 'Você', isHost: true, restrictions: [] }];
+
+  const fullPayment = tablePayments.find((p) => p.scope === 'full') ?? null;
+  const individualPaymentsByGuestId: Record<string, TablePaymentRecord> = {};
+
+  for (const payment of tablePayments) {
+    if (payment.scope === 'individual' && payment.payerGuestId) {
+      individualPaymentsByGuestId[payment.payerGuestId] = payment;
+    }
+  }
+
+  let alreadyPaidByIndividuals = 0;
+  for (const payment of Object.values(individualPaymentsByGuestId)) {
+    alreadyPaidByIndividuals += Math.max(0, Number(payment.amount) || 0);
+  }
+  alreadyPaidByIndividuals = Number(alreadyPaidByIndividuals.toFixed(2));
+
+  const guestStatuses: GuestPaymentStatusRow[] = guests.map((g, idx) => {
+    const splitRow = split.byGuest.find((r) => r.guestId === g.id);
+    const individualPayment = individualPaymentsByGuestId[g.id] ?? null;
+    const paid = Boolean(fullPayment || individualPayment);
+    return {
+      guestId: g.id,
+      name: getGuestDisplayLabel(g, idx),
+      paid,
+      payment: fullPayment ?? individualPayment,
+      shareAmount: splitRow?.totalShare ?? 0,
+    };
+  });
+
+  const paidGuestIds = guestStatuses.filter((g) => g.paid).map((g) => g.guestId);
+  const allGuestsPaidIndividually =
+    guestStatuses.length > 0 && guestStatuses.every((g) => g.paid);
+  const isFullySettled = Boolean(fullPayment) || allGuestsPaidIndividually;
+  const isPartiallyPaid = !isFullySettled && paidGuestIds.length > 0;
+
+  const remainingTableAmount = isFullySettled
+    ? 0
+    : Math.max(0, Number((split.tableTotal - alreadyPaidByIndividuals).toFixed(2)));
+
+  return {
+    fullPayment,
+    paidGuestIds,
+    individualPaymentsByGuestId,
+    alreadyPaidByIndividuals,
+    remainingTableAmount,
+    isFullySettled,
+    isPartiallyPaid,
+    guestStatuses,
+  };
+}
+
+/**
+ * Resolves the coupon calculation basis and recorded out-of-pocket spend for a guest:
+ * - If the guest paid the full table (or their individual share), coupon is based on what they paid.
+ * - If another friend paid the full table, the guest still earns a welcome/return coupon
+ *   based on their share (or base tier 10% OFF promoter / 20% OFF detractor if share is 0),
+ *   with recorded out-of-pocket paidAmount = 0 to prevent double-counting in table financials.
+ */
+export function resolveGuestCouponBasis(params: {
+  guestId: string;
+  rating: number;
+  individualShare: number;
+  tableTotal: number;
+  payFullTableSelected: boolean;
+  isCollaborative: boolean;
+  paymentStatus: TablePaymentStatusSummary;
+}): {
+  couponSpentBasis: number;
+  recordedPaidAmount: number;
+  coveredByFullPayer: TablePaymentRecord | null;
+  ownPayment: TablePaymentRecord | null;
+} {
+  const {
+    guestId,
+    rating,
+    individualShare,
+    tableTotal,
+    payFullTableSelected,
+    isCollaborative,
+    paymentStatus,
+  } = params;
+
+  const fullPayment = paymentStatus.fullPayment;
+  if (fullPayment) {
+    if (fullPayment.payerGuestId === guestId) {
+      const paid = fullPayment.amount > 0 ? fullPayment.amount : tableTotal;
+      return {
+        couponSpentBasis: Number(paid.toFixed(2)),
+        recordedPaidAmount: Number(paid.toFixed(2)),
+        coveredByFullPayer: null,
+        ownPayment: fullPayment,
+      };
+    }
+
+    // Covered by another friend's full-table payment: welcome/return coupon without double-charging
+    const baseWelcomeSpent =
+      individualShare > 0 ? individualShare : rating <= 3 ? 85 : 50;
+    return {
+      couponSpentBasis: Number(baseWelcomeSpent.toFixed(2)),
+      recordedPaidAmount: 0,
+      coveredByFullPayer: fullPayment,
+      ownPayment: null,
+    };
+  }
+
+  const individualPayment =
+    paymentStatus.individualPaymentsByGuestId[guestId] ?? null;
+  if (individualPayment) {
+    const basis =
+      individualPayment.amount > 0
+        ? individualPayment.amount
+        : individualShare > 0
+          ? individualShare
+          : rating <= 3
+            ? 85
+            : 50;
+    return {
+      couponSpentBasis: Number(basis.toFixed(2)),
+      recordedPaidAmount: Number(individualPayment.amount.toFixed(2)),
+      coveredByFullPayer: null,
+      ownPayment: individualPayment,
+    };
+  }
+
+  // Pre-payment preview
+  const plannedAmount =
+    !isCollaborative || payFullTableSelected
+      ? paymentStatus.remainingTableAmount > 0
+        ? paymentStatus.remainingTableAmount
+        : tableTotal
+      : individualShare;
+
+  return {
+    couponSpentBasis: Number(Math.max(0, plannedAmount).toFixed(2)),
+    recordedPaidAmount: Number(Math.max(0, plannedAmount).toFixed(2)),
+    coveredByFullPayer: null,
+    ownPayment: null,
+  };
+}
+
 export function calculateTableEconomicsSummary(
-  reviews: TableReview[]
+  reviews: TableReview[],
+  realTableTotal?: number,
+  tablePayments: TablePaymentRecord[] = []
 ): TableEconomicsSummary {
-  let totalPaidAmount = 0;
+  let summedPaidAmount = 0;
   let totalMaxDiscountCap = 0;
   let totalEstimatedIncrementalRevenue = 0;
   let promoterCount = 0;
   let detractorCount = 0;
 
   for (const review of reviews) {
-    totalPaidAmount += Math.max(0, Number(review.paidAmount) || 0);
+    summedPaidAmount += Math.max(0, Number(review.paidAmount) || 0);
     totalMaxDiscountCap += Math.max(0, Number(review.maxDiscountCap) || 0);
     totalEstimatedIncrementalRevenue += Math.max(
       0,
@@ -351,6 +527,27 @@ export function calculateTableEconomicsSummary(
       detractorCount += 1;
     } else {
       promoterCount += 1;
+    }
+  }
+
+  const hasFullPayment = tablePayments.some((p) => p.scope === 'full');
+  const hasRealTotal = typeof realTableTotal === 'number' && realTableTotal > 0;
+
+  let totalPaidAmount = summedPaidAmount;
+  if (hasRealTotal) {
+    if (hasFullPayment || summedPaidAmount > realTableTotal) {
+      totalPaidAmount = realTableTotal;
+    }
+  } else if (hasFullPayment) {
+    const fullPaymentAmount = tablePayments
+      .filter((p) => p.scope === 'full')
+      .reduce((max, p) => Math.max(max, Math.max(0, Number(p.amount) || 0)), 0);
+    const individualPaidBeforeFull = tablePayments
+      .filter((p) => p.scope === 'individual')
+      .reduce((sum, p) => sum + Math.max(0, Number(p.amount) || 0), 0);
+    const actualTablePaid = fullPaymentAmount + individualPaidBeforeFull;
+    if (actualTablePaid > 0) {
+      totalPaidAmount = actualTablePaid;
     }
   }
 

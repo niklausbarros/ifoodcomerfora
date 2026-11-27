@@ -229,6 +229,21 @@ export interface TableReview {
   createdAt: string;
 }
 
+export type TablePaymentScope = 'full' | 'individual';
+
+export type TablePaymentMethod = 'credit_card' | 'pix';
+
+export interface TablePaymentRecord {
+  id: string;
+  payerGuestId: string;
+  payerName: string;
+  scope: TablePaymentScope;
+  method: TablePaymentMethod;
+  amount: number;
+  cardLabel?: string;
+  paidAt: string;
+}
+
 export interface TableEconomicsSummary {
   totalPaidAmount: number;
   totalMaxDiscountCap: number;
@@ -282,6 +297,7 @@ export interface PersistedJourneyState {
   payFullTable: boolean;
   orderItems: OrderItem[];
   tableReviews: TableReview[];
+  tablePayments: TablePaymentRecord[];
   sommelierRecommendation: SommelierRecommendation | null;
   rating: number;
   feedbackTags: string[];

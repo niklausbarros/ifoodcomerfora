@@ -1,4 +1,4 @@
-import type { OrderItem, TableGuest } from '../types/journey.ts';
+import type { OrderItem, TableGuest, TablePaymentRecord } from '../types/journey.ts';
 
 export const TABLE_SYNC_CHANNEL_NAME = 'ifood_comer_fora_mesa';
 
@@ -9,6 +9,7 @@ export interface TableSyncSnapshot {
   updatedAt: number;
   orderItems: OrderItem[];
   tableGuests: TableGuest[];
+  tablePayments?: TablePaymentRecord[];
 }
 
 export function getTableSnapshotStorageKey(reservationCode: string): string {
@@ -49,7 +50,8 @@ export function broadcastTableUpdate(
   reservationCode: string,
   orderItems: OrderItem[],
   tableGuests: TableGuest[],
-  senderId: string
+  senderId: string,
+  tablePayments: TablePaymentRecord[] = []
 ): TableSyncSnapshot | null {
   if (typeof window === 'undefined' || !reservationCode) return null;
 
@@ -60,6 +62,7 @@ export function broadcastTableUpdate(
     updatedAt: Date.now(),
     orderItems,
     tableGuests,
+    tablePayments,
   };
 
   // 1. Persist per-table snapshot in localStorage (also triggers `storage` event in other tabs!)

@@ -31,6 +31,9 @@ import type {
   Restaurant,
   SavedBenefit,
   TableGuest,
+  TablePaymentMethod,
+  TablePaymentRecord,
+  TablePaymentScope,
   TableReview,
   VisitHistoryRecord,
 } from './types/journey.ts';
@@ -39,10 +42,12 @@ import {
   buildInitialTableGuests,
   calculateOrderMetrics,
   calculateTableSplit,
+  computeTablePaymentStatus,
   generateReservationCode,
   getCircadianModeFromHour,
   getGuestDisplayLabel,
   removeLastIdleGuest,
+  resolveGuestCouponBasis,
 } from './utils/metrics.ts';
 import {
   extractCompanionsFromQuery,
@@ -75,6 +80,7 @@ import {
   getVisitTimestampMs,
   mergeVisitHistory,
   sanitizeRtdbKey,
+  syncAddTablePayment,
   syncAddVisitHistory,
   syncCreateOrUpdateTable,
   syncRemoveGuest,
@@ -112,6 +118,7 @@ export default function App() {
     string | null
   >(null);
   const [isGeneratingCampaign, setIsGeneratingCampaign] = useState(false);
+  const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
   // Desktop right panel visibility: starts open on normal desktop visits, starts minimized on invite links (?code= or ?mesa=)
   const [isDataPanelOpen, setIsDataPanelOpen] = useState<boolean>(() => {
@@ -219,6 +226,7 @@ export default function App() {
             reservation: cloudRes.table!.reservation,
             orderItems: cloudRes.table!.tableItems,
             tableReviews: cloudRes.table!.tableReviews,
+            tablePayments: cloudRes.table!.tablePayments,
             activeAct: 2,
             activeGuestId: cloudRes.table!.guests[0]?.id ?? 'host',
             payFullTable: false,
@@ -266,6 +274,8 @@ export default function App() {
         tableGuests: mergedGuests,
       };
 
+      const mergedPayments = liveSnapshot?.tablePayments ?? [];
+
       lastSommelierKeyRef.current = '';
       shouldBroadcastSyncRef.current = false;
       setJourney((prev) => ({
@@ -273,6 +283,7 @@ export default function App() {
         reservation: finalReservation,
         orderItems: mergedItems,
         tableReviews: [],
+        tablePayments: mergedPayments,
         activeAct: 2,
         activeGuestId: mergedGuests[0]?.id ?? 'host',
         payFullTable: false,
@@ -287,7 +298,7 @@ export default function App() {
       void runCloudWrite(() =>
         syncCreateOrUpdateTable(
           finalReservation.code,
-          buildCloudTablePayload(finalReservation, mergedItems, [])
+          buildCloudTablePayload(finalReservation, mergedItems, [], mergedPayments)
         )
       );
     };
@@ -326,6 +337,7 @@ export default function App() {
               tableGuests: nextGuests,
             },
             orderItems: snapshot.orderItems,
+            tablePayments: snapshot.tablePayments ?? prev.tablePayments,
             activeGuestId: activeStillExists ? prev.activeGuestId : nextGuests[0].id,
           };
         });
@@ -333,7 +345,7 @@ export default function App() {
     );
   }, [activeReservationCode]);
 
-  // Broadcast local table mutations (items or guests) immediately to any other open tab on the same reservationCode
+  // Broadcast local table mutations (items, guests, or payments) immediately to any other open tab on the same reservationCode
   useEffect(() => {
     if (!shouldBroadcastSyncRef.current || !journey.reservation) return;
     shouldBroadcastSyncRef.current = false;
@@ -341,11 +353,13 @@ export default function App() {
       journey.reservation.code,
       journey.orderItems,
       journey.reservation.tableGuests,
-      tabSenderIdRef.current
+      tabSenderIdRef.current,
+      journey.tablePayments
     );
   }, [
     journey.reservation,
     journey.orderItems,
+    journey.tablePayments,
   ]);
 
   const mergeIncomingCloudVisits = useCallback(
@@ -437,7 +451,8 @@ export default function App() {
                 buildCloudTablePayload(
                   current.reservation!,
                   current.orderItems,
-                  current.tableReviews
+                  current.tableReviews,
+                  current.tablePayments
                 )
               )
             );
@@ -448,15 +463,20 @@ export default function App() {
         const localSig = computeTableSyncSignature(
           current.reservation.tableGuests,
           current.orderItems,
-          current.tableReviews
+          current.tableReviews,
+          current.tablePayments
         );
         const remoteSig = computeTableSyncSignature(
           res.table.guests,
           res.table.tableItems,
-          res.table.tableReviews
+          res.table.tableReviews,
+          res.table.tablePayments
         );
 
         if (localSig !== remoteSig) {
+          if (res.table.tablePayments.some((p) => p.scope === 'full')) {
+            setSommelierSheetOpen(false);
+          }
           shouldBroadcastSyncRef.current = false;
           setJourney((prev) => {
             if (!prev.reservation || prev.reservation.code !== activeReservationCode) {
@@ -482,6 +502,7 @@ export default function App() {
               },
               orderItems: res.table!.tableItems,
               tableReviews: res.table!.tableReviews,
+              tablePayments: res.table!.tablePayments,
               activeGuestId: activeStillExists
                 ? prev.activeGuestId
                 : nextGuests[0].id,
@@ -772,13 +793,14 @@ export default function App() {
         payFullTable: false,
         orderItems: [],
         tableReviews: [],
+        tablePayments: [],
         sommelierRecommendation: null,
         lastCampaign: null,
       }));
       void runCloudWrite(() =>
         syncCreateOrUpdateTable(
           newReservation.code,
-          buildCloudTablePayload(newReservation, [], [])
+          buildCloudTablePayload(newReservation, [], [], [])
         )
       );
     },
@@ -1114,6 +1136,10 @@ export default function App() {
   const handleAddOrderItem = useCallback(
     (item: MenuItem, viaUpsellIA: boolean, sharedWithTable = false) => {
       const current = journeyRef.current;
+      // Block adding items once the full table bill has been paid
+      if (current.tablePayments.some((p) => p.scope === 'full')) {
+        return;
+      }
       const guests = current.reservation?.tableGuests ?? [];
       const currentGuestIdxRaw = guests.findIndex(
         (g) => g.id === current.activeGuestId
@@ -1201,6 +1227,9 @@ export default function App() {
   const handleDecrementOrderItem = useCallback(
     (menuItemId: number) => {
       const current = journeyRef.current;
+      if (current.tablePayments.some((p) => p.scope === 'full')) {
+        return;
+      }
       let idx = current.orderItems.findIndex(
         (o) =>
           o.menuItemId === menuItemId &&
@@ -1258,6 +1287,9 @@ export default function App() {
   const handleToggleShareOrderItem = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
+      if (current.tablePayments.some((p) => p.scope === 'full')) {
+        return;
+      }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
 
       const originalItem = current.orderItems[itemIndex];
@@ -1303,13 +1335,78 @@ export default function App() {
     [runCloudWrite]
   );
 
+  const handleConfirmSimulatedPayment = useCallback(
+    async (payload: {
+      scope: TablePaymentScope;
+      method: TablePaymentMethod;
+      amount: number;
+      cardLabel?: string;
+    }) => {
+      const current = journeyRef.current;
+      if (!current.reservation || isProcessingPayment) return;
+
+      setIsProcessingPayment(true);
+      try {
+        // ~700ms simulated confirmation feedback
+        await new Promise((resolve) => setTimeout(resolve, 700));
+
+        const latest = journeyRef.current;
+        if (!latest.reservation) return;
+
+        const guests =
+          latest.reservation.tableGuests?.length > 0
+            ? latest.reservation.tableGuests
+            : buildInitialTableGuests(
+                latest.reservation.guests,
+                latest.reservation.restrictions
+              );
+        const payerIdxRaw = guests.findIndex(
+          (g) => g.id === latest.activeGuestId
+        );
+        const payerIdx = payerIdxRaw >= 0 ? payerIdxRaw : 0;
+        const payer = guests[payerIdx] ?? guests[0];
+        const payerName = getGuestDisplayLabel(payer, payerIdx);
+
+        const paymentRecord: TablePaymentRecord = {
+          id: `pay-${sanitizeRtdbKey(payer.id)}-${payload.scope}`,
+          payerGuestId: payer.id,
+          payerName,
+          scope: payload.scope,
+          method: payload.method,
+          amount: Number(Math.max(0, payload.amount).toFixed(2)),
+          ...(payload.cardLabel ? { cardLabel: payload.cardLabel } : {}),
+          paidAt: new Date().toISOString(),
+        };
+
+        const mergedPayments = [
+          ...latest.tablePayments.filter((p) => p.id !== paymentRecord.id),
+          paymentRecord,
+        ].sort((a, b) => Date.parse(a.paidAt) - Date.parse(b.paidAt));
+
+        shouldBroadcastSyncRef.current = true;
+        setJourney((prev) => ({
+          ...prev,
+          tablePayments: mergedPayments,
+        }));
+
+        const reservationCode = latest.reservation.code;
+        await runCloudWrite(() =>
+          syncAddTablePayment(reservationCode, paymentRecord)
+        );
+      } finally {
+        setIsProcessingPayment(false);
+      }
+    },
+    [isProcessingPayment, runCloudWrite]
+  );
+
   const handleGenerateBenefit = useCallback(async () => {
     const current = journeyRef.current;
     if (!current.reservation) return;
 
     setIsGeneratingCampaign(true);
     try {
-      // Pull one final live snapshot right before closing so no just-added friend order is missed
+      // Pull one final live snapshot right before closing so no just-added friend order/payment is missed
       let finalGuests =
         current.reservation.tableGuests?.length > 0
           ? current.reservation.tableGuests
@@ -1319,6 +1416,7 @@ export default function App() {
             );
       let finalOrderItems = current.orderItems;
       let latestRemoteReviews = current.tableReviews;
+      let finalPayments = current.tablePayments;
 
       if (pendingCloudWritesRef.current === 0) {
         const latestCloud = await fetchLiveTable(current.reservation.code);
@@ -1332,6 +1430,16 @@ export default function App() {
           }
           if (latestCloud.table.tableReviews.length > 0) {
             latestRemoteReviews = latestCloud.table.tableReviews;
+          }
+          if (latestCloud.table.tablePayments.length > 0) {
+            const byId = new Map<string, TablePaymentRecord>();
+            for (const p of latestCloud.table.tablePayments) byId.set(p.id, p);
+            for (const p of current.tablePayments) {
+              if (!byId.has(p.id)) byId.set(p.id, p);
+            }
+            finalPayments = Array.from(byId.values()).sort(
+              (a, b) => Date.parse(a.paidAt) - Date.parse(b.paidAt)
+            );
           }
         }
       }
@@ -1347,21 +1455,33 @@ export default function App() {
       const evaluatorRow =
         split.byGuest.find((r) => r.guestId === evaluator.id) ??
         split.byGuest[0];
+      const paymentStatus = computeTablePaymentStatus(
+        finalPayments,
+        finalGuests,
+        split
+      );
 
-      const effectiveSpent =
-        !isCollaborative || current.payFullTable
-          ? split.tableTotal
-          : evaluatorRow?.totalShare ?? 0;
+      const couponBasis = resolveGuestCouponBasis({
+        guestId: evaluator.id,
+        rating: current.rating,
+        individualShare: evaluatorRow?.totalShare ?? 0,
+        tableTotal: split.tableTotal,
+        payFullTableSelected: current.payFullTable,
+        isCollaborative,
+        paymentStatus,
+      });
 
       const evaluatorItems = finalOrderItems.filter(
         (i) => i.orderedByGuestId === evaluator.id || i.sharedWithTable
       );
-      const itemsForMessage =
-        !isCollaborative || current.payFullTable
-          ? finalOrderItems
-          : evaluatorItems.length > 0
-            ? evaluatorItems
-            : finalOrderItems;
+      const paidFullSelf =
+        couponBasis.ownPayment?.scope === 'full' ||
+        (!isCollaborative && !couponBasis.coveredByFullPayer);
+      const itemsForMessage = paidFullSelf
+        ? finalOrderItems
+        : evaluatorItems.length > 0
+          ? evaluatorItems
+          : finalOrderItems;
 
       const { campaign, source } = await requestCrmCampaign(
         current.reservation.restaurantId,
@@ -1370,7 +1490,7 @@ export default function App() {
         current.rating,
         current.feedbackTags,
         {
-          spentOverride: effectiveSpent,
+          spentOverride: couponBasis.couponSpentBasis,
           evaluatorName,
           isHost: evaluator.isHost,
         }
@@ -1385,7 +1505,6 @@ export default function App() {
         hour: '2-digit',
         minute: '2-digit',
       });
-      const roundedSpent = Number(effectiveSpent.toFixed(2));
 
       const newReview: TableReview = {
         guestId: evaluator.id,
@@ -1393,7 +1512,7 @@ export default function App() {
         rating: current.rating,
         tags: [...current.feedbackTags],
         isDetractor: current.rating <= 3,
-        paidAmount: roundedSpent,
+        paidAmount: couponBasis.recordedPaidAmount,
         couponCode: campaign.codigoCupom,
         discountPercent: campaign.discountPercent,
         maxDiscountCap: campaign.maxCap,
@@ -1419,6 +1538,11 @@ export default function App() {
         createdAt: nowIso,
       };
 
+      const visitTicketAmount =
+        couponBasis.recordedPaidAmount > 0
+          ? couponBasis.recordedPaidAmount
+          : couponBasis.couponSpentBasis;
+
       const visitId = `vis-${sanitizeRtdbKey(current.reservation.code)}-${sanitizeRtdbKey(evaluator.id)}-${now.getTime()}`;
       const newVisit: VisitHistoryRecord = {
         id: visitId,
@@ -1433,7 +1557,7 @@ export default function App() {
         feedbackTags: [...current.feedbackTags],
         baseTicket: metrics.baseTicket,
         aiUpsellAmount: metrics.aiUpsellAmount,
-        finalTicket: roundedSpent,
+        finalTicket: visitTicketAmount,
         aiUpsellPercent: metrics.aiUpsellPercent,
         itemsCount: metrics.totalItems,
         couponCode: campaign.codigoCupom,
@@ -1466,6 +1590,7 @@ export default function App() {
           : prev.reservation,
         orderItems: finalOrderItems,
         tableReviews: mergedReviews,
+        tablePayments: finalPayments,
         lastCampaign: campaign,
         aiSource: source,
         savedBenefits: [newBenefit, ...prev.savedBenefits],
@@ -1509,7 +1634,8 @@ export default function App() {
 
   const canAccessAct2 = Boolean(journey.reservation);
   const canAccessAct3 =
-    Boolean(journey.reservation) && journey.orderItems.length > 0;
+    Boolean(journey.reservation) &&
+    (journey.orderItems.length > 0 || journey.tablePayments.length > 0);
 
   const handleSelectAct = useCallback(
     (act: JourneyAct) => {
@@ -1682,6 +1808,7 @@ export default function App() {
                       payFullTable: false,
                       orderItems: [],
                       tableReviews: [],
+                      tablePayments: [],
                       sommelierRecommendation: null,
                       lastCampaign: null,
                     }));
@@ -1719,6 +1846,7 @@ export default function App() {
                   joinedGuestNotice={joinedGuestNotice}
                   onDismissJoinedGuestNotice={() => setJoinedGuestNotice(null)}
                   cloudSyncStatus={cloudSyncStatus}
+                  tablePayments={journey.tablePayments}
                   onProceedToCheckout={() => {
                     setSommelierSheetOpen(false);
                     setJourney((prev) => ({
@@ -1741,6 +1869,9 @@ export default function App() {
                   }
                   cloudSyncStatus={cloudSyncStatus}
                   orderItems={journey.orderItems}
+                  tablePayments={journey.tablePayments}
+                  isProcessingPayment={isProcessingPayment}
+                  onConfirmSimulatedPayment={handleConfirmSimulatedPayment}
                   rating={journey.rating}
                   onChangeRating={(stars) =>
                     setJourney((prev) => ({ ...prev, rating: stars }))
@@ -1782,6 +1913,7 @@ export default function App() {
                 reservation={journey.reservation}
                 orderItems={journey.orderItems}
                 tableReviews={journey.tableReviews}
+                tablePayments={journey.tablePayments}
                 lastCampaign={journey.lastCampaign}
                 savedBenefits={journey.savedBenefits}
                 visitHistory={journey.visitHistory}
@@ -1821,6 +1953,7 @@ export default function App() {
               reservation={journey.reservation}
               orderItems={journey.orderItems}
               tableReviews={journey.tableReviews}
+              tablePayments={journey.tablePayments}
               lastCampaign={journey.lastCampaign}
               savedBenefits={journey.savedBenefits}
               visitHistory={journey.visitHistory}

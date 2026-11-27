@@ -4,6 +4,7 @@ import {
   Star,
   Copy,
   Check,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
   RotateCcw,
@@ -19,16 +20,23 @@ import type {
   OrderItem,
   Reservation,
   TableGuest,
+  TablePaymentMethod,
+  TablePaymentRecord,
+  TablePaymentScope,
 } from '../types/journey.ts';
 import {
   calculateCouponRule,
   calculateOrderMetrics,
   calculateTableSplit,
+  computeTablePaymentStatus,
   formatBRL,
   getGuestDisplayLabel,
   getGuestDisplayLabelById,
   getGuestInitials,
+  getPaymentMethodLabel,
+  resolveGuestCouponBasis,
 } from '../utils/metrics.ts';
+import { PaymentSimulationCard } from './PaymentSimulationCard.tsx';
 
 interface Act3PostVisitProps {
   reservation: Reservation;
@@ -38,6 +46,14 @@ interface Act3PostVisitProps {
   onTogglePayFullTable: (checked: boolean) => void;
   cloudSyncStatus: CloudSyncStatus;
   orderItems: OrderItem[];
+  tablePayments: TablePaymentRecord[];
+  isProcessingPayment: boolean;
+  onConfirmSimulatedPayment: (payload: {
+    scope: TablePaymentScope;
+    method: TablePaymentMethod;
+    amount: number;
+    cardLabel?: string;
+  }) => Promise<void>;
   rating: number;
   onChangeRating: (stars: number) => void;
   feedbackTags: string[];
@@ -68,6 +84,9 @@ export function Act3PostVisit({
   onTogglePayFullTable,
   cloudSyncStatus,
   orderItems,
+  tablePayments,
+  isProcessingPayment,
+  onConfirmSimulatedPayment,
   rating,
   onChangeRating,
   feedbackTags,
@@ -113,14 +132,73 @@ export function Act3PostVisit({
     [orderItems, tableGuests]
   );
 
+  const paymentStatus = useMemo(
+    () => computeTablePaymentStatus(tablePayments, tableGuests, split),
+    [tablePayments, tableGuests, split]
+  );
+
   const evaluatorRow =
     split.byGuest.find((r) => r.guestId === evaluator.id) ?? split.byGuest[0];
   const individualShare = evaluatorRow?.totalShare ?? 0;
-  const payableAmount =
-    !isCollaborative || payFullTable ? split.tableTotal : individualShare;
-  const effectiveSpentForCoupon = payableAmount;
 
-  const previewRule = calculateCouponRule(effectiveSpentForCoupon, rating);
+  const couponBasis = useMemo(
+    () =>
+      resolveGuestCouponBasis({
+        guestId: evaluator.id,
+        rating,
+        individualShare,
+        tableTotal: split.tableTotal,
+        payFullTableSelected: payFullTable,
+        isCollaborative,
+        paymentStatus,
+      }),
+    [
+      evaluator.id,
+      rating,
+      individualShare,
+      split.tableTotal,
+      payFullTable,
+      isCollaborative,
+      paymentStatus,
+    ]
+  );
+
+  const { coveredByFullPayer, ownPayment } = couponBasis;
+  const isActiveGuestPaid = Boolean(coveredByFullPayer || ownPayment);
+
+  const fullTablePayableAmount =
+    paymentStatus.alreadyPaidByIndividuals > 0
+      ? paymentStatus.remainingTableAmount
+      : split.tableTotal;
+
+  const currentPayAmount = !isCollaborative
+    ? split.tableTotal
+    : payFullTable
+      ? fullTablePayableAmount
+      : individualShare;
+
+  const previewRule = calculateCouponRule(couponBasis.couponSpentBasis, rating);
+
+  const alreadyPaidOthers = useMemo(
+    () =>
+      paymentStatus.guestStatuses.filter(
+        (g) => g.paid && g.guestId !== evaluator.id
+      ),
+    [paymentStatus.guestStatuses, evaluator.id]
+  );
+
+  const paymentBadgeLabel = useMemo(() => {
+    if (coveredByFullPayer) {
+      return `Conta quitada por ${coveredByFullPayer.payerName}`;
+    }
+    if (ownPayment) {
+      if (ownPayment.method === 'pix') {
+        return 'Pago via Pix';
+      }
+      return `Pago no ${ownPayment.cardLabel || 'Cartão •••• 4829'}`;
+    }
+    return null;
+  }, [coveredByFullPayer, ownPayment]);
 
   const handleCopyCoupon = (code: string) => {
     if (navigator.clipboard) {
@@ -130,13 +208,28 @@ export function Act3PostVisit({
     setTimeout(() => setCopiedCode(false), 2000);
   };
 
+  const handlePaySubmit = (method: TablePaymentMethod, cardLabel?: string) => {
+    const scope: TablePaymentScope =
+      !isCollaborative || payFullTable ? 'full' : 'individual';
+    void onConfirmSimulatedPayment({
+      scope,
+      method,
+      amount: currentPayAmount,
+      cardLabel,
+    });
+  };
+
   return (
     <section aria-label="Pós-visita e cupom" className="p-4 pb-8 space-y-5">
       {/* Compact Header */}
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <h1 className="font-display text-2xl font-bold tracking-tight text-[#1A1A1A] dark:text-[#F4F4F5] leading-tight">
-            {campaign ? 'Seu cupomzinho chegou!' : 'Obrigado pela visita!'}
+            {campaign
+              ? 'Seu cupomzinho chegou!'
+              : isActiveGuestPaid
+                ? 'Obrigado pela visita!'
+                : 'Fechar conta da mesa'}
           </h1>
           <p className="text-sm text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 truncate">
             {reservation.restaurantName} · {reservation.neighborhood}
@@ -161,20 +254,21 @@ export function Act3PostVisit({
         )}
       </div>
 
-      {/* Discreet Evaluator Switcher for Collaborative Tables */}
+      {/* Discreet Participant Switcher for Collaborative Tables */}
       {isCollaborative && !campaign && (
         <div
           data-testid="act3-evaluator-switcher"
           className="flex items-center justify-between gap-2 flex-wrap"
         >
           <span className="text-xs font-medium text-[#6B7280] dark:text-[#A1A1AA]">
-            Quem está avaliando?
+            {isActiveGuestPaid ? 'Quem está avaliando?' : 'Quem está pagando?'}
           </span>
           <div className="flex items-center gap-1.5 flex-wrap">
             {tableGuests.map((guest, idx) => {
               const selected = guest.id === evaluator.id;
               const hasName = guest.name.trim().length > 0;
               const guestLabel = getGuestDisplayLabel(guest, idx);
+              const guestPaid = paymentStatus.paidGuestIds.includes(guest.id);
               return (
                 <button
                   key={guest.id}
@@ -195,6 +289,17 @@ export function Act3PostVisit({
                     )}
                   </span>
                   <span>{guestLabel}</span>
+                  {guestPaid && (
+                    <span
+                      className={`text-[10px] font-bold ${
+                        selected
+                          ? 'text-emerald-300 dark:text-emerald-700'
+                          : 'text-emerald-600 dark:text-emerald-400'
+                      }`}
+                    >
+                      ✓
+                    </span>
+                  )}
                 </button>
               );
             })}
@@ -202,7 +307,7 @@ export function Act3PostVisit({
         </div>
       )}
 
-      {/* Collapsible Compact Bill Total (dynamically updates when "Vou pagar a conta toda" is selected) */}
+      {/* Collapsible Compact Bill Total */}
       <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] overflow-hidden transition-colors duration-500">
         <button
           type="button"
@@ -211,20 +316,65 @@ export function Act3PostVisit({
           data-testid="act3-toggle-items-btn"
           className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer hover:bg-[#FAF9F6]/60 dark:hover:bg-[#0D0D0F]/40 transition-colors"
         >
-          {isCollaborative ? (
+          {coveredByFullPayer ? (
+            <div className="min-w-0">
+              <p
+                data-testid="act3-payable-label"
+                className="text-xs font-semibold text-emerald-700 dark:text-emerald-400"
+              >
+                Conta quitada por {coveredByFullPayer.payerName}
+              </p>
+              <p
+                data-testid="act3-payable-amount"
+                className="font-display text-xl font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight mt-0.5"
+              >
+                {formatBRL(split.tableTotal)}
+              </p>
+              <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
+                Total da mesa ({metrics.totalItems}{' '}
+                {metrics.totalItems === 1 ? 'item' : 'itens'} · {tableGuests.length}{' '}
+                pessoas)
+              </p>
+            </div>
+          ) : ownPayment ? (
+            <div className="min-w-0">
+              <p
+                data-testid="act3-payable-label"
+                className="text-xs font-semibold text-emerald-700 dark:text-emerald-400"
+              >
+                {ownPayment.scope === 'full'
+                  ? 'Conta total quitada'
+                  : 'Sua parte quitada'}
+              </p>
+              <p
+                data-testid="act3-payable-amount"
+                className="font-display text-xl font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums leading-tight mt-0.5"
+              >
+                {formatBRL(ownPayment.amount)}
+              </p>
+              <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5">
+                Via{' '}
+                {ownPayment.method === 'pix'
+                  ? 'Pix'
+                  : ownPayment.cardLabel || 'Cartão •••• 4829'}
+              </p>
+            </div>
+          ) : isCollaborative ? (
             payFullTable ? (
               <div className="min-w-0">
                 <p
                   data-testid="act3-payable-label"
                   className="text-xs font-semibold text-[#1A1A1A] dark:text-[#E4E4E7]"
                 >
-                  Total que você vai pagar
+                  {paymentStatus.alreadyPaidByIndividuals > 0
+                    ? 'Restante da conta da mesa'
+                    : 'Total que você vai pagar'}
                 </p>
                 <p
                   data-testid="act3-payable-amount"
                   className="font-display text-2xl font-extrabold text-[#EA1D2C] tabular-nums leading-tight mt-0.5"
                 >
-                  {formatBRL(split.tableTotal)}
+                  {formatBRL(fullTablePayableAmount)}
                 </p>
                 <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
                   Conta completa da mesa ({metrics.totalItems}{' '}
@@ -296,7 +446,7 @@ export function Act3PostVisit({
             data-testid="act3-items-list"
             className="px-4 pb-4 pt-2 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-2"
           >
-            {isCollaborative && payFullTable && (
+            {isCollaborative && payFullTable && !isActiveGuestPaid && (
               <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
                 Todos os itens de todos os participantes estão incluídos no total.
               </p>
@@ -350,15 +500,23 @@ export function Act3PostVisit({
             className="px-4 py-2.5 border-t border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6]/70 dark:bg-[#0D0D0F]/50 space-y-1"
           >
             <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed tabular-nums">
-              {split.byGuest.map((row, idx) => (
-                <span key={row.guestId}>
-                  {idx > 0 && ' • '}
-                  <strong className="text-[#1A1A1A] dark:text-[#E4E4E7]">
-                    {row.name}:
-                  </strong>{' '}
-                  {formatBRL(row.individualTotal)}
-                </span>
-              ))}
+              {split.byGuest.map((row, idx) => {
+                const rowPaid = paymentStatus.paidGuestIds.includes(row.guestId);
+                return (
+                  <span key={row.guestId}>
+                    {idx > 0 && ' • '}
+                    <strong className="text-[#1A1A1A] dark:text-[#E4E4E7]">
+                      {row.name}:
+                    </strong>{' '}
+                    {formatBRL(row.individualTotal)}
+                    {rowPaid && (
+                      <span className="ml-1 font-semibold text-emerald-700 dark:text-emerald-400">
+                        Pago ✓
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
               <span>
                 {' • '}
                 <strong
@@ -383,229 +541,317 @@ export function Act3PostVisit({
         )}
       </div>
 
-      {/* Explicit 2-Option Payment Selector (Collaborative Tables >= 2 guests) */}
-      {isCollaborative && !campaign && (
+      {/* ETAPA A (Caso 1): Alguém da mesa JÁ pagou a conta toda e não foi o participante ativo */}
+      {!campaign && coveredByFullPayer && (
         <div
-          data-testid="act3-payment-selector"
-          className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
+          role="status"
+          data-testid="act3-already-paid-by-other-card"
+          className="rounded-2xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/90 dark:bg-emerald-950/35 p-4 space-y-2 transition-colors duration-500"
         >
-          <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
-            <Users className="w-3.5 h-3.5 text-[#EA1D2C]" aria-hidden="true" />
-            <span>Como você vai pagar hoje?</span>
-          </p>
-          <div
-            className="grid grid-cols-1 gap-2"
-            role="radiogroup"
-            aria-label="Escolher forma de pagamento da mesa"
-          >
-            <button
-              type="button"
-              role="radio"
-              aria-checked={!payFullTable}
-              data-testid="pay-mode-individual"
-              onClick={() => onTogglePayFullTable(false)}
-              className={`w-full px-3.5 py-3 rounded-xl border text-left flex items-center justify-between gap-3 transition-all cursor-pointer ${
-                !payFullTable
-                  ? 'border-[#EA1D2C] bg-[#EA1D2C]/5 dark:bg-[#EA1D2C]/10'
-                  : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C]/40'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span
-                  aria-hidden="true"
-                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                    !payFullTable
-                      ? 'border-[#EA1D2C]'
-                      : 'border-[#D4D1C9] dark:border-[#52525B]'
-                  }`}
-                >
-                  {!payFullTable && (
-                    <span className="w-2 h-2 rounded-full bg-[#EA1D2C]" />
-                  )}
-                </span>
-                <span className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                  Pagar só minha parte ({formatBRL(individualShare)})
-                </span>
-              </div>
-            </button>
-
-            <button
-              type="button"
-              role="radio"
-              aria-checked={payFullTable}
-              data-testid="pay-mode-full-table"
-              onClick={() => onTogglePayFullTable(true)}
-              className={`w-full px-3.5 py-3 rounded-xl border text-left flex items-center justify-between gap-3 transition-all cursor-pointer ${
-                payFullTable
-                  ? 'border-[#EA1D2C] bg-[#EA1D2C]/5 dark:bg-[#EA1D2C]/10'
-                  : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C]/40'
-              }`}
-            >
-              <div className="flex items-center gap-2.5 min-w-0">
-                <span
-                  aria-hidden="true"
-                  className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
-                    payFullTable
-                      ? 'border-[#EA1D2C]'
-                      : 'border-[#D4D1C9] dark:border-[#52525B]'
-                  }`}
-                >
-                  {payFullTable && (
-                    <span className="w-2 h-2 rounded-full bg-[#EA1D2C]" />
-                  )}
-                </span>
-                <span className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                  Vou pagar a conta toda ({formatBRL(split.tableTotal)})
-                </span>
-              </div>
-            </button>
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-emerald-600 text-white flex items-center justify-center shrink-0">
+              <CheckCircle2 className="w-5 h-5" aria-hidden="true" />
+            </div>
+            <div className="min-w-0 space-y-1">
+              <h2 className="font-display text-base font-bold text-emerald-900 dark:text-emerald-100 leading-snug">
+                A conta da mesa já foi paga!
+              </h2>
+              <p className="text-xs text-emerald-800 dark:text-emerald-200 leading-relaxed tabular-nums">
+                <strong>{coveredByFullPayer.payerName}</strong> quitou o total da mesa (
+                {formatBRL(coveredByFullPayer.amount)}) via{' '}
+                {getPaymentMethodLabel(coveredByFullPayer.method)}. Obrigado por nos
+                escolher — avalie nosso restaurante e ganhe seu cupomzinho!
+              </p>
+            </div>
           </div>
-          <p
-            data-testid="act3-coupon-preview-rule"
-            className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums"
-          >
-            Cupomzinho calculado sobre{' '}
-            <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
-              {formatBRL(effectiveSpentForCoupon)}
-            </strong>{' '}
-            →{' '}
-            <strong className="text-[#EA1D2C]">
-              {previewRule.discountPercent}% OFF (teto {formatBRL(previewRule.maxCap)})
-            </strong>
-          </p>
         </div>
       )}
 
-      {/* Step 1: Lean Rating + Friendly Switches */}
-      {!campaign ? (
-        <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-5 space-y-5 transition-colors duration-500">
-          {/* 5 Large Clickable Stars */}
-          <div className="space-y-2.5">
-            <h2 className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
-              {isCollaborative && !evaluator.isHost
-                ? `Como foi a experiência pra ${evaluatorLabel}?`
-                : 'Como foi sua experiência?'}
-            </h2>
+      {/* ETAPA A (Caso 2): Participante ainda não pagou e ninguém pagou a conta toda */}
+      {!campaign && !isActiveGuestPaid && (
+        <div className="space-y-4">
+          {isCollaborative && (
             <div
-              className="grid grid-cols-5 gap-2"
-              role="radiogroup"
-              aria-label="Avaliar de 1 a 5 estrelas"
+              data-testid="act3-payment-selector"
+              className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
             >
-              {[1, 2, 3, 4, 5].map((star) => {
-                const active = star <= rating;
-                return (
-                  <button
-                    key={star}
-                    type="button"
-                    role="radio"
-                    aria-checked={rating === star}
-                    aria-label={`${star} ${star === 1 ? 'estrela' : 'estrelas'}`}
-                    onClick={() => onChangeRating(star)}
-                    className={`h-13 rounded-xl border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
-                      active
-                        ? 'border-amber-400/70 bg-amber-50/70 dark:bg-amber-950/25'
-                        : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-amber-400/40'
-                    }`}
-                  >
-                    <Star
-                      className={`w-6 h-6 transition-colors ${
-                        active
-                          ? 'fill-amber-400 text-amber-400'
-                          : 'text-[#D4D1C9] dark:text-[#52525B]'
-                      }`}
-                    />
-                  </button>
-                );
-              })}
-            </div>
-          </div>
+              <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+                <Users className="w-3.5 h-3.5 text-[#EA1D2C]" aria-hidden="true" />
+                <span>Como você vai pagar hoje?</span>
+              </p>
 
-          {/* Simple Human Feedback Chips */}
-          <div className="space-y-2">
-            <p className="text-xs font-medium text-[#6B7280] dark:text-[#A1A1AA]">
-              O que chamou atenção? (opcional)
-            </p>
-            <div className="flex flex-wrap gap-1.5" role="group" aria-label="Destaques da visita">
-              {FEEDBACK_TAGS.map((tag) => {
-                const active = feedbackTags.includes(tag);
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    onClick={() => onToggleFeedbackTag(tag)}
-                    aria-pressed={active}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
-                      active
-                        ? 'bg-[#1A1A1A] text-white border-[#1A1A1A] dark:bg-[#F4F4F5] dark:text-[#0D0D0F] dark:border-[#F4F4F5]'
-                        : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#6B7280] dark:text-[#A1A1AA] border-[#E8E6E1] dark:border-[#27272A] hover:border-[#1A1A1A]/30'
-                    }`}
-                  >
-                    {tag}
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-
-
-          {/* Friendly Toggle Switch */}
-          <div className="pt-1 border-t border-[#E8E6E1] dark:border-[#27272A]">
-            <div className="flex items-start justify-between gap-3 pt-3">
-              <div className="min-w-0">
-                <label
-                  htmlFor="benefits-switch"
-                  className="text-sm font-medium text-[#1A1A1A] dark:text-[#F4F4F5] leading-snug block cursor-pointer"
+              {alreadyPaidOthers.length > 0 && (
+                <div
+                  data-testid="act3-partial-paid-notice"
+                  className="px-3 py-2 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/50 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center flex-wrap gap-x-2 gap-y-1 tabular-nums"
                 >
-                  Quero receber mimos e descontos desse restaurante
-                </label>
-                <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
-                  {phoneSimulated} • simulação
+                  <span className="font-semibold">Já pagaram:</span>
+                  {alreadyPaidOthers.map((g) => (
+                    <span key={g.guestId} className="inline-flex items-center gap-1 font-medium">
+                      {g.name} ({formatBRL(g.payment?.amount ?? g.shareAmount)}){' '}
+                      <strong>Pago ✓</strong>
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <div
+                className="grid grid-cols-1 gap-2"
+                role="radiogroup"
+                aria-label="Escolher forma de pagamento da mesa"
+              >
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={!payFullTable}
+                  data-testid="pay-mode-individual"
+                  disabled={isProcessingPayment}
+                  onClick={() => onTogglePayFullTable(false)}
+                  className={`w-full px-3.5 py-3 rounded-xl border text-left flex items-center justify-between gap-3 transition-all cursor-pointer ${
+                    !payFullTable
+                      ? 'border-[#EA1D2C] bg-[#EA1D2C]/5 dark:bg-[#EA1D2C]/10'
+                      : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C]/40'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      aria-hidden="true"
+                      className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                        !payFullTable
+                          ? 'border-[#EA1D2C]'
+                          : 'border-[#D4D1C9] dark:border-[#52525B]'
+                      }`}
+                    >
+                      {!payFullTable && (
+                        <span className="w-2 h-2 rounded-full bg-[#EA1D2C]" />
+                      )}
+                    </span>
+                    <span className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums">
+                      Pagar só minha parte ({formatBRL(individualShare)})
+                    </span>
+                  </div>
+                </button>
+
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={payFullTable}
+                  data-testid="pay-mode-full-table"
+                  disabled={isProcessingPayment}
+                  onClick={() => onTogglePayFullTable(true)}
+                  className={`w-full px-3.5 py-3 rounded-xl border text-left flex items-center justify-between gap-3 transition-all cursor-pointer ${
+                    payFullTable
+                      ? 'border-[#EA1D2C] bg-[#EA1D2C]/5 dark:bg-[#EA1D2C]/10'
+                      : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C]/40'
+                  }`}
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      aria-hidden="true"
+                      className={`w-4 h-4 rounded-full border-2 flex items-center justify-center shrink-0 ${
+                        payFullTable
+                          ? 'border-[#EA1D2C]'
+                          : 'border-[#D4D1C9] dark:border-[#52525B]'
+                      }`}
+                    >
+                      {payFullTable && (
+                        <span className="w-2 h-2 rounded-full bg-[#EA1D2C]" />
+                      )}
+                    </span>
+                    <span className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums">
+                      Vou pagar a conta toda ({formatBRL(fullTablePayableAmount)})
+                    </span>
+                  </div>
+                </button>
+              </div>
+
+              <p
+                data-testid="act3-coupon-preview-rule"
+                className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums"
+              >
+                Após pagar, seu cupomzinho será calculado sobre{' '}
+                <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
+                  {formatBRL(couponBasis.couponSpentBasis)}
+                </strong>{' '}
+                →{' '}
+                <strong className="text-[#EA1D2C]">
+                  {previewRule.discountPercent}% OFF (teto {formatBRL(previewRule.maxCap)})
+                </strong>
+              </p>
+            </div>
+          )}
+
+          {/* 1-Click Simulated Payment Card (Credit Card & Pix) */}
+          <PaymentSimulationCard
+            reservationCode={reservation.code}
+            holderName={evaluatorLabel}
+            amount={currentPayAmount}
+            isProcessing={isProcessingPayment}
+            onPay={handlePaySubmit}
+          />
+        </div>
+      )}
+
+      {/* ETAPA B: Avaliar Restaurante (liberada SOMENTE após conta quitada — própria ou por outro amigo) */}
+      {!campaign && isActiveGuestPaid && (
+        <div
+          data-testid="act3-rating-stage"
+          className="space-y-4"
+        >
+          {ownPayment && (
+            <div
+              role="status"
+              data-testid="act3-payment-approved-banner"
+              className="rounded-2xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/90 dark:bg-emerald-950/35 px-4 py-3.5 flex items-start gap-2.5"
+            >
+              <CheckCircle2
+                className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
+              <div className="min-w-0">
+                <p className="text-xs font-bold text-emerald-900 dark:text-emerald-100 leading-snug">
+                  Pagamento aprovado! Agora avalie o restaurante para liberar seu cupomzinho.
+                </p>
+                <p className="text-[11px] text-emerald-800 dark:text-emerald-300 mt-0.5 tabular-nums">
+                  {formatBRL(ownPayment.amount)} via{' '}
+                  {ownPayment.method === 'pix'
+                    ? 'Pix'
+                    : ownPayment.cardLabel || 'Cartão •••• 4829'}
                 </p>
               </div>
-              <button
-                id="benefits-switch"
-                type="button"
-                role="switch"
-                aria-checked={optInAccepted}
-                onClick={() => onToggleOptIn(!optInAccepted)}
-                className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#EA1D2C] ${
-                  optInAccepted ? 'bg-[#EA1D2C]' : 'bg-[#D4D1C9] dark:bg-[#3F3F46]'
-                }`}
-              >
-                <span className="sr-only">Receber mimos e descontos desse restaurante</span>
-                <span
-                  className={`inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
-                    optInAccepted ? 'translate-x-6' : 'translate-x-1'
-                  }`}
-                />
-              </button>
             </div>
-          </div>
-
-          {/* Single Primary CTA */}
-          <button
-            type="button"
-            disabled={isGeneratingCampaign || !optInAccepted}
-            onClick={onGenerateBenefit}
-            className="w-full h-12 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-50 disabled:cursor-not-allowed text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
-          >
-            <Ticket className="w-4 h-4" aria-hidden="true" />
-            <span>
-              {isGeneratingCampaign
-                ? 'Preparando seu cupomzinho...'
-                : 'Avaliar e pegar meu cupom'}
-            </span>
-          </button>
-
-          {!optInAccepted && (
-            <p className="text-[11px] text-center text-[#6B7280] dark:text-[#A1A1AA]">
-              Ative a chave acima pra liberar seu cupom da próxima visita.
-            </p>
           )}
+
+          <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-5 space-y-5 transition-colors duration-500">
+            {/* 5 Large Clickable Stars */}
+            <div className="space-y-2.5">
+              <h2 className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                {isCollaborative && !evaluator.isHost
+                  ? `Como foi a experiência pra ${evaluatorLabel}?`
+                  : 'Como foi sua experiência?'}
+              </h2>
+              <div
+                className="grid grid-cols-5 gap-2"
+                role="radiogroup"
+                aria-label="Avaliar de 1 a 5 estrelas"
+              >
+                {[1, 2, 3, 4, 5].map((star) => {
+                  const active = star <= rating;
+                  return (
+                    <button
+                      key={star}
+                      type="button"
+                      role="radio"
+                      aria-checked={rating === star}
+                      aria-label={`${star} ${star === 1 ? 'estrela' : 'estrelas'}`}
+                      onClick={() => onChangeRating(star)}
+                      className={`h-13 rounded-xl border flex items-center justify-center transition-all cursor-pointer active:scale-95 ${
+                        active
+                          ? 'border-amber-400/70 bg-amber-50/70 dark:bg-amber-950/25'
+                          : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-amber-400/40'
+                      }`}
+                    >
+                      <Star
+                        className={`w-6 h-6 transition-colors ${
+                          active
+                            ? 'fill-amber-400 text-amber-400'
+                            : 'text-[#D4D1C9] dark:text-[#52525B]'
+                        }`}
+                      />
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Simple Human Feedback Chips */}
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-[#6B7280] dark:text-[#A1A1AA]">
+                O que chamou atenção? (opcional)
+              </p>
+              <div className="flex flex-wrap gap-1.5" role="group" aria-label="Destaques da visita">
+                {FEEDBACK_TAGS.map((tag) => {
+                  const active = feedbackTags.includes(tag);
+                  return (
+                    <button
+                      key={tag}
+                      type="button"
+                      onClick={() => onToggleFeedbackTag(tag)}
+                      aria-pressed={active}
+                      className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-medium border transition-colors cursor-pointer whitespace-nowrap ${
+                        active
+                          ? 'bg-[#1A1A1A] text-white border-[#1A1A1A] dark:bg-[#F4F4F5] dark:text-[#0D0D0F] dark:border-[#F4F4F5]'
+                          : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#6B7280] dark:text-[#A1A1AA] border-[#E8E6E1] dark:border-[#27272A] hover:border-[#1A1A1A]/30'
+                      }`}
+                    >
+                      {tag}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Friendly Toggle Switch */}
+            <div className="pt-1 border-t border-[#E8E6E1] dark:border-[#27272A]">
+              <div className="flex items-start justify-between gap-3 pt-3">
+                <div className="min-w-0">
+                  <label
+                    htmlFor="benefits-switch"
+                    className="text-sm font-medium text-[#1A1A1A] dark:text-[#F4F4F5] leading-snug block cursor-pointer"
+                  >
+                    Quero receber mimos e descontos desse restaurante
+                  </label>
+                  <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
+                    {phoneSimulated} • simulação
+                  </p>
+                </div>
+                <button
+                  id="benefits-switch"
+                  type="button"
+                  role="switch"
+                  aria-checked={optInAccepted}
+                  onClick={() => onToggleOptIn(!optInAccepted)}
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#EA1D2C] ${
+                    optInAccepted ? 'bg-[#EA1D2C]' : 'bg-[#D4D1C9] dark:bg-[#3F3F46]'
+                  }`}
+                >
+                  <span className="sr-only">Receber mimos e descontos desse restaurante</span>
+                  <span
+                    className={`inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                      optInAccepted ? 'translate-x-6' : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+            </div>
+
+            {/* Single Primary CTA */}
+            <button
+              type="button"
+              disabled={isGeneratingCampaign || !optInAccepted}
+              onClick={onGenerateBenefit}
+              data-testid="act3-submit-review-btn"
+              className="w-full h-12 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-50 disabled:cursor-not-allowed text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <Ticket className="w-4 h-4" aria-hidden="true" />
+              <span>
+                {isGeneratingCampaign
+                  ? 'Preparando seu cupomzinho...'
+                  : 'Avaliar e pegar meu cupom'}
+              </span>
+            </button>
+
+            {!optInAccepted && (
+              <p className="text-[11px] text-center text-[#6B7280] dark:text-[#A1A1AA]">
+                Ative a chave acima pra liberar seu cupom da próxima visita.
+              </p>
+            )}
+          </div>
         </div>
-      ) : (
-        /* Step 2: Animated Visual "Cupomzinho" Perforated Ticket */
+      )}
+
+      {/* ETAPA C: Animated Visual "Cupomzinho" Perforated Ticket */}
+      {campaign && (
         <motion.div
           initial={{ opacity: 0, y: 14, scale: 0.97 }}
           animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -635,6 +881,16 @@ export function Act3PostVisit({
                   <Ticket className="w-5 h-5" aria-hidden="true" />
                 </div>
               </div>
+
+              {paymentBadgeLabel && (
+                <p
+                  data-testid="cupomzinho-payment-badge"
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-700 dark:text-emerald-400"
+                >
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>{paymentBadgeLabel}</span>
+                </p>
+              )}
 
               <p className="text-sm text-[#1A1A1A] dark:text-[#E4E4E7] leading-relaxed pt-1">
                 {campaign.mensagem}

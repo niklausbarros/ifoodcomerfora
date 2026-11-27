@@ -24,6 +24,7 @@ import type {
   OrderItem,
   Reservation,
   SavedBenefit,
+  TablePaymentRecord,
   TableReview,
   VisitHistoryRecord,
 } from '../types/journey.ts';
@@ -31,7 +32,9 @@ import {
   calculateOrderMetrics,
   calculateTableEconomicsSummary,
   calculateTableSplit,
+  computeTablePaymentStatus,
   formatBRL,
+  getPaymentMethodLabel,
 } from '../utils/metrics.ts';
 
 interface LiveDataPanelProps {
@@ -42,6 +45,7 @@ interface LiveDataPanelProps {
   reservation: Reservation | null;
   orderItems: OrderItem[];
   tableReviews: TableReview[];
+  tablePayments: TablePaymentRecord[];
   lastCampaign: CrmCampaign | null;
   savedBenefits: SavedBenefit[];
   visitHistory: VisitHistoryRecord[];
@@ -58,6 +62,7 @@ export function LiveDataPanel({
   reservation,
   orderItems,
   tableReviews,
+  tablePayments,
   lastCampaign,
   savedBenefits,
   visitHistory,
@@ -75,16 +80,26 @@ export function LiveDataPanel({
     [reservation?.tableGuests]
   );
   const isCollaborative = tableGuests.length >= 2;
-  const split = useMemo(
-    () => (isCollaborative ? calculateTableSplit(orderItems, tableGuests) : null),
-    [isCollaborative, orderItems, tableGuests]
+  const fullSplit = useMemo(
+    () => calculateTableSplit(orderItems, tableGuests),
+    [orderItems, tableGuests]
   );
+  const split = isCollaborative ? fullSplit : null;
+  const paymentStatus = useMemo(
+    () => computeTablePaymentStatus(tablePayments, tableGuests, fullSplit),
+    [tablePayments, tableGuests, fullSplit]
+  );
+  const realTableTotal = split ? split.tableTotal : metrics.finalTicket;
   const tableEconomics = useMemo(
     () =>
       tableReviews.length > 0
-        ? calculateTableEconomicsSummary(tableReviews)
+        ? calculateTableEconomicsSummary(
+            tableReviews,
+            realTableTotal,
+            tablePayments
+          )
         : null,
-    [tableReviews]
+    [tableReviews, realTableTotal, tablePayments]
   );
 
   const baseRatio =
@@ -222,6 +237,43 @@ export function LiveDataPanel({
                   : 'Nenhuma informada'}
               </span>
             </p>
+            {(orderItems.length > 0 || tablePayments.length > 0) && (
+              <div
+                data-testid="panel-live-payment-status"
+                className={`mt-2 px-3 py-2 rounded-xl border text-[11px] font-semibold leading-snug tabular-nums ${
+                  paymentStatus.isFullySettled
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                    : paymentStatus.isPartiallyPaid
+                      ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-300'
+                      : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#6B7280] dark:text-[#A1A1AA]'
+                }`}
+              >
+                {paymentStatus.fullPayment ? (
+                  <span>
+                    ✅ Conta total quitada por {paymentStatus.fullPayment.payerName} via{' '}
+                    {getPaymentMethodLabel(paymentStatus.fullPayment.method)} (
+                    {formatBRL(paymentStatus.fullPayment.amount)})
+                  </span>
+                ) : paymentStatus.isFullySettled ? (
+                  <span>
+                    ✅ Conta total quitada ({paymentStatus.guestStatuses.length}/
+                    {paymentStatus.guestStatuses.length} participantes pagos ·{' '}
+                    {formatBRL(realTableTotal)})
+                  </span>
+                ) : paymentStatus.isPartiallyPaid ? (
+                  <span>
+                    🟡 Pagamento parcial:{' '}
+                    {paymentStatus.guestStatuses
+                      .map((g) => `${g.name} (${g.paid ? 'Pago' : 'Pendente'})`)
+                      .join(' • ')}
+                  </span>
+                ) : (
+                  <span>
+                    ⏳ Aguardando pagamento ({formatBRL(realTableTotal)})
+                  </span>
+                )}
+              </div>
+            )}
           </div>
         ) : (
           <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
@@ -273,16 +325,28 @@ export function LiveDataPanel({
               <span>Divisão da Conta por Pessoa</span>
             </p>
             <div className="flex flex-wrap gap-1.5 text-xs tabular-nums">
-              {split.byGuest.map((row) => (
-                <span
-                  key={row.guestId}
-                  data-testid={`panel-split-${row.guestId}`}
-                  className="px-2 py-1 rounded-lg bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#E4E4E7]"
-                >
-                  <span className="font-semibold">{row.name}:</span>{' '}
-                  {formatBRL(row.totalShare)}
-                </span>
-              ))}
+              {split.byGuest.map((row) => {
+                const isRowPaid = paymentStatus.paidGuestIds.includes(row.guestId);
+                return (
+                  <span
+                    key={row.guestId}
+                    data-testid={`panel-split-${row.guestId}`}
+                    className={`px-2 py-1 rounded-lg border ${
+                      isRowPaid
+                        ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200 dark:border-emerald-900/60 text-emerald-900 dark:text-emerald-200'
+                        : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#E4E4E7]'
+                    }`}
+                  >
+                    <span className="font-semibold">{row.name}:</span>{' '}
+                    {formatBRL(row.totalShare)}
+                    {isRowPaid && (
+                      <span className="ml-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-400">
+                        Pago ✓
+                      </span>
+                    )}
+                  </span>
+                );
+              })}
               {split.sharedTotal > 0 && (
                 <span
                   data-testid="panel-split-shared"
@@ -292,12 +356,12 @@ export function LiveDataPanel({
                 </span>
               )}
             </div>
-            {activeAct === 3 && payFullTable && (
+            {activeAct === 3 && payFullTable && !paymentStatus.isFullySettled && (
               <p
                 data-testid="panel-pay-full-table-note"
                 className="text-[11px] font-semibold text-[#EA1D2C] pt-1 tabular-nums"
               >
-                Pagamento unificado ativo: {formatBRL(split.tableTotal)} (conta toda)
+                Pagamento unificado selecionado: {formatBRL(paymentStatus.remainingTableAmount || split.tableTotal)} (conta toda)
               </p>
             )}
           </div>
@@ -449,7 +513,11 @@ export function LiveDataPanel({
                         Gasto
                       </span>
                       <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
-                        {formatBRL(review.paidAmount)}
+                        {review.paidAmount === 0 &&
+                        paymentStatus.fullPayment &&
+                        paymentStatus.fullPayment.payerGuestId !== review.guestId
+                          ? `Pago por ${paymentStatus.fullPayment.payerName}`
+                          : formatBRL(review.paidAmount)}
                       </strong>
                     </div>
                     <div>
@@ -494,7 +562,7 @@ export function LiveDataPanel({
             <div className="grid grid-cols-3 gap-2.5">
               <div className="p-2.5 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F]">
                 <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
-                  Total Gasto na Mesa
+                  Total Real da Mesa
                 </p>
                 <p
                   data-testid="consolidated-total-paid"

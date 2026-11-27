@@ -9,6 +9,9 @@ import type {
   Restaurant,
   SeatingArea,
   TableGuest,
+  TablePaymentMethod,
+  TablePaymentRecord,
+  TablePaymentScope,
   TableReview,
   VisitHistoryRecord,
 } from '../types/journey.ts';
@@ -77,6 +80,7 @@ export interface CloudTablePayload {
   guestsMap: Record<string, CloudGuestRecord>;
   itemsMap: Record<string, CloudOrderItemRecord>;
   reviewsMap?: Record<string, TableReview>;
+  paymentsMap?: Record<string, TablePaymentRecord>;
   updatedAt: number;
 }
 
@@ -86,6 +90,7 @@ export interface ParsedLiveTable {
   guests: TableGuest[];
   tableItems: OrderItem[];
   tableReviews: TableReview[];
+  tablePayments: TablePaymentRecord[];
   updatedAt: number;
 }
 
@@ -154,7 +159,8 @@ export function toCloudOrderItemRecord(item: OrderItem): CloudOrderItemRecord {
 export function buildCloudTablePayload(
   reservation: Reservation,
   orderItems: OrderItem[],
-  tableReviews: TableReview[] = []
+  tableReviews: TableReview[] = [],
+  tablePayments: TablePaymentRecord[] = []
 ): CloudTablePayload {
   const guestsMap: Record<string, CloudGuestRecord> = {};
   const guests = reservation.tableGuests ?? [];
@@ -175,6 +181,12 @@ export function buildCloudTablePayload(
     reviewsMap[key] = { ...review };
   }
 
+  const paymentsMap: Record<string, TablePaymentRecord> = {};
+  for (const payment of tablePayments) {
+    const key = sanitizeRtdbKey(payment.id);
+    paymentsMap[key] = { ...payment };
+  }
+
   return {
     rid: reservation.restaurantId,
     code: reservation.code,
@@ -188,6 +200,7 @@ export function buildCloudTablePayload(
     guestsMap,
     itemsMap,
     ...(Object.keys(reviewsMap).length > 0 ? { reviewsMap } : {}),
+    ...(Object.keys(paymentsMap).length > 0 ? { paymentsMap } : {}),
     updatedAt: Date.now(),
   };
 }
@@ -440,12 +453,68 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     return a.createdAt.localeCompare(b.createdAt) || a.guestId.localeCompare(b.guestId);
   });
 
+  const paymentsRaw =
+    obj.paymentsMap && typeof obj.paymentsMap === 'object'
+      ? Object.values(obj.paymentsMap as Record<string, unknown>)
+      : [];
+
+  const tablePayments: TablePaymentRecord[] = [];
+  for (const entry of paymentsRaw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const pay = entry as Record<string, unknown>;
+    const id = typeof pay.id === 'string' ? pay.id.trim() : '';
+    const payerGuestId =
+      typeof pay.payerGuestId === 'string' ? pay.payerGuestId.trim() : '';
+    if (!id || !payerGuestId) continue;
+
+    const ownerIdx = guests.findIndex((g) => g.id === payerGuestId);
+    const owner = ownerIdx >= 0 ? guests[ownerIdx] : undefined;
+    const payerName =
+      (typeof pay.payerName === 'string' && pay.payerName.trim()) ||
+      (owner ? getGuestDisplayLabel(owner, ownerIdx) : 'Participante');
+
+    const scope: TablePaymentScope =
+      pay.scope === 'full' ? 'full' : 'individual';
+    const method: TablePaymentMethod =
+      pay.method === 'credit_card' ? 'credit_card' : 'pix';
+    const amount = Math.max(0, Number(pay.amount) || 0);
+    const cardLabel =
+      typeof pay.cardLabel === 'string' && pay.cardLabel.trim()
+        ? pay.cardLabel.trim()
+        : undefined;
+    const paidAt =
+      typeof pay.paidAt === 'string' && pay.paidAt.trim()
+        ? pay.paidAt.trim()
+        : new Date(0).toISOString();
+
+    tablePayments.push({
+      id,
+      payerGuestId,
+      payerName,
+      scope,
+      method,
+      amount: Number(amount.toFixed(2)),
+      ...(cardLabel ? { cardLabel } : {}),
+      paidAt,
+    });
+  }
+
+  tablePayments.sort((a, b) => {
+    const tA = Date.parse(a.paidAt);
+    const tB = Date.parse(b.paidAt);
+    if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+      return tA - tB;
+    }
+    return a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id);
+  });
+
   return {
     reservation,
     restaurant,
     guests,
     tableItems,
     tableReviews,
+    tablePayments,
     updatedAt:
       typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
         ? obj.updatedAt
@@ -460,7 +529,8 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
 export function computeTableSyncSignature(
   guests: TableGuest[],
   orderItems: OrderItem[],
-  tableReviews: TableReview[] = []
+  tableReviews: TableReview[] = [],
+  tablePayments: TablePaymentRecord[] = []
 ): string {
   const gSig = guests
     .map(
@@ -482,7 +552,14 @@ export function computeTableSyncSignature(
     )
     .sort()
     .join('|');
-  return `${gSig}##${iSig}##${rSig}`;
+  const pSig = [...tablePayments]
+    .map(
+      (p) =>
+        `${p.id}:${p.payerGuestId}:${p.payerName}:${p.scope}:${p.method}:${p.amount}:${p.cardLabel ?? ''}:${p.paidAt}`
+    )
+    .sort()
+    .join('|');
+  return `${gSig}##${iSig}##${rSig}##${pSig}`;
 }
 
 async function fetchWithTimeout(
@@ -663,6 +740,39 @@ export async function syncUpsertTableReview(
     };
     const res = await fetchWithTimeout(
       `${FIREBASE_DB_URL}/mesas/${encodeURIComponent(safeCode)}/reviewsMap/${encodeURIComponent(safeGuestId)}.json`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncAddTablePayment(
+  code: string,
+  payment: TablePaymentRecord
+): Promise<boolean> {
+  const safeCode = sanitizeRtdbKey(code);
+  const safePaymentId = sanitizeRtdbKey(payment.id);
+  if (!safeCode || !safePaymentId || typeof fetch !== 'function') return false;
+  try {
+    const payload: TablePaymentRecord = {
+      id: payment.id,
+      payerGuestId: payment.payerGuestId,
+      payerName: payment.payerName,
+      scope: payment.scope,
+      method: payment.method,
+      amount: Number((Number(payment.amount) || 0).toFixed(2)),
+      ...(payment.cardLabel ? { cardLabel: payment.cardLabel } : {}),
+      paidAt: payment.paidAt || new Date().toISOString(),
+    };
+    const res = await fetchWithTimeout(
+      `${FIREBASE_DB_URL}/mesas/${encodeURIComponent(safeCode)}/paymentsMap/${encodeURIComponent(safePaymentId)}.json`,
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
