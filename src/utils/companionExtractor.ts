@@ -48,6 +48,7 @@ const STATIC_FORBIDDEN_WORDS = new Set<string>([
   'colegas',
   'colega',
   'esposa',
+  'esposo',
   'marido',
   'namorada',
   'namorado',
@@ -241,7 +242,10 @@ const STATIC_FORBIDDEN_WORDS = new Set<string>([
   'negocios',
   'festa',
   'aniversario',
+  'niver',
   'comemoracao',
+  'comemorar',
+  'celebrar',
   'date',
   'encontro',
   'casa',
@@ -332,6 +336,15 @@ const STATIC_FORBIDDEN_WORDS = new Set<string>([
   'levar',
   'chamar',
   'convidar',
+  'encontrar',
+  'surpreender',
+  'homenagear',
+  'gosta',
+  'adora',
+  'prefere',
+  'serio',
+  'alergia',
+  'intolerancia',
 ]);
 
 export function capitalizePersonName(raw: string): string {
@@ -445,12 +458,61 @@ export function sanitizeExtractedCompanions(raw: unknown): ExtractedCompanion[] 
 }
 
 /**
- * Local deterministic fallback extractor for Portuguese companion phrases:
- * - "vou jantar com o emanuel" -> [{ name: "Emanuel", restrictions: [] }]
- * - "almoço com a Maria e o Pedro que é vegano" -> [{ name: "Maria", restrictions: [] }, { name: "Pedro", restrictions: ["Vegano"] }]
+ * Safely merges companions returned by Gemini and the local deterministic extractor.
+ * Deduplicates case- and accent-insensitively while combining dietary restrictions.
+ * Never wipes local matches when Gemini returns [].
+ */
+export function mergeExtractedCompanions(
+  primary: ExtractedCompanion[],
+  secondary: ExtractedCompanion[]
+): ExtractedCompanion[] {
+  const cleanPrimary = sanitizeExtractedCompanions(primary);
+  const cleanSecondary = sanitizeExtractedCompanions(secondary);
+
+  const byKey = new Map<string, ExtractedCompanion>();
+  const orderedKeys: string[] = [];
+
+  const upsert = (companion: ExtractedCompanion) => {
+    const key = normalizeGeoText(companion.name);
+    if (!key) return;
+    const existing = byKey.get(key);
+    if (!existing) {
+      if (orderedKeys.length >= MAX_COMPANIONS_EXTRACT) return;
+      orderedKeys.push(key);
+      byKey.set(key, {
+        name: companion.name,
+        restrictions: [...companion.restrictions],
+      });
+    } else {
+      const mergedRestrictions = [...existing.restrictions];
+      for (const r of companion.restrictions) {
+        if (!mergedRestrictions.includes(r)) {
+          mergedRestrictions.push(r);
+        }
+      }
+      byKey.set(key, {
+        ...existing,
+        restrictions: mergedRestrictions,
+      });
+    }
+  };
+
+  for (const c of cleanPrimary) upsert(c);
+  for (const c of cleanSecondary) upsert(c);
+
+  return orderedKeys.map((k) => byKey.get(k)!);
+}
+
+/**
+ * Local deterministic extractor for natural Portuguese companion phrases:
+ * - "quero levar o emanuel para jantar" -> [{ name: "Emanuel", restrictions: [] }]
+ * - "levar o emanuel e a thainá" -> [{ name: "Emanuel", restrictions: [] }, { name: "Thainá", restrictions: [] }]
+ * - "aniversário da maria no itaim" -> [{ name: "Maria", restrictions: [] }]
+ * - "almoço com o pedro (vegano) e a julia" -> [{ name: "Pedro", restrictions: ["Vegano"] }, { name: "Julia", restrictions: [] }]
+ * - "surpreender o emanuel" / "eu e o emanuel" -> [{ name: "Emanuel", restrictions: [] }]
  * - "jantar com minha esposa" / "para 4 pessoas" -> []
  */
-export function extractCompanionsFallback(query: string): ExtractedCompanion[] {
+export function extractCompanionsFromQuery(query: string): ExtractedCompanion[] {
   if (!query || typeof query !== 'string') return [];
 
   const found: ExtractedCompanion[] = [];
@@ -471,17 +533,22 @@ export function extractCompanionsFallback(query: string): ExtractedCompanion[] {
     });
   };
 
-  // Segment clauses initiated by "com ..." or "eu e ..."
-  // Require whitespace after optional articles so "com amigos" NEVER splits into "com a" + "migos"
+  // Match all natural Portuguese companion introducers (case-insensitive, accent-aware):
+  // - levar [o/a/os/as]
+  // - [ir/sair/jantar/almoçar/comer/comemorar/celebrar] com [o/a/os/as]
+  // - convidar|chamar|encontrar|surpreender|homenagear [o/a/os/as]
+  // - aniversário|niver [do/da/dos/das/de]
+  // - eu e|eu, [o/a/os/as]
+  // Require whitespace after optional articles so "com amigos" NEVER splits into "com a" + "migos".
   const clauseRegex =
-    /(?:(?:^|[\s,;.!?])(?:com\s+(?:(?:o|a|os|as)\s+)?|eu\s*(?:,|e)\s*(?:(?:o|a|os|as)\s+)?))(.+?)(?=(?:\s+(?:na|no|nas|nos|em|para|pra|pro|ate|até|perto|aqui|hoje|amanha|amanhã|as|às)\b|[.!?;]|$))/gi;
+    /(?:^|[\s,;.!?])(?:(?:levar|convidar|chamar|encontrar|surpreender|homenagear)\s+(?:(?:o|a|os|as)\s+)?|(?:(?:ir|sair|jantar|almo[cç]ar|comer|comemorar|celebrar)\s+)?com\s+(?:(?:o|a|os|as)\s+)?|(?:anivers[aá]rio|niver)\s+(?:(?:do|da|dos|das|de)\s+)?|eu\s*(?:,|e)\s+(?:(?:o|a|os|as)\s+)?)(.+?)(?=(?:\s+(?:para|pra|pro|pros|pras|no|na|nas|nos|em|hoje|amanh[aã]|at[eé]|por|jantar|almo[cç]ar|almo[cç]o|comer|beber|perto|aqui|[aà]s)\b|[.!?;]|$))/gi;
 
   let clauseMatch: RegExpExecArray | null;
   while ((clauseMatch = clauseRegex.exec(query)) !== null) {
     const segment = clauseMatch[1]?.trim();
     if (!segment) continue;
 
-    // Split lists by "," or " e " while preserving inline restriction clauses like "Pedro que é vegano"
+    // Split lists by "," or " e " while preserving inline restriction clauses like "Pedro (vegano)" or "Pedro que é vegano"
     const parts = segment
       .split(/\s*,\s*|\s+e\s+/i)
       .map((p) => p.trim())
@@ -494,11 +561,13 @@ export function extractCompanionsFallback(query: string): ExtractedCompanion[] {
       }
 
       const cleanedPart = part.replace(/^(?:o|a|os|as)\s+/i, '').trim();
-      const firstWordMatch = cleanedPart.match(/^([A-Za-zÀ-ÿ]{2,})(.*)$/);
+      // Cut the candidate name strictly before "que" or non-letter separators while keeping remainder for restriction extraction
+      const beforeQue = cleanedPart.split(/\s+que\b/i)[0]?.trim() ?? '';
+      const firstWordMatch = beforeQue.match(/^([A-Za-zÀ-ÿ]{2,})(.*)$/);
       if (!firstWordMatch) continue;
 
       const candidateWord = firstWordMatch[1];
-      const remainder = firstWordMatch[2] ?? '';
+      const remainder = cleanedPart.slice(candidateWord.length);
 
       // If this part starts with a multi-word SP location (e.g. "Vila Olímpia"), skip
       const twoWordNorm = normalizeGeoText(
@@ -512,6 +581,9 @@ export function extractCompanionsFallback(query: string): ExtractedCompanion[] {
 
   return sanitizeExtractedCompanions(found);
 }
+
+// Backwards-compatible alias
+export const extractCompanionsFallback = extractCompanionsFromQuery;
 
 /**
  * Resolves effective guest count:

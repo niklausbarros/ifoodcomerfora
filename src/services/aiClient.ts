@@ -11,7 +11,12 @@ import type {
   SommelierRecommendation,
   VibeMatchResult,
 } from '../types/journey.ts';
-import { sanitizeExtractedCompanions } from '../utils/companionExtractor.ts';
+import { extractGuestCountFromQuery } from '../data/spGeo.ts';
+import {
+  mergeExtractedCompanions,
+  resolveEffectiveGuestCount,
+  sanitizeExtractedCompanions,
+} from '../utils/companionExtractor.ts';
 import {
   fallbackCrmCampaign,
   fallbackSommelier,
@@ -101,11 +106,20 @@ export async function requestVibeSearch(
         : data.detectedLocation !== undefined
           ? data.detectedLocation
           : detectedLocation;
-    const resolvedCompanions = Array.isArray(data.extractedCompanions)
+    const serverCompanions = Array.isArray(data.extractedCompanions)
       ? sanitizeExtractedCompanions(data.extractedCompanions)
-      : fallbackCompanions;
-    const resolvedGuests =
-      data.extractedGuests !== undefined ? data.extractedGuests : extractedGuests;
+      : [];
+    const resolvedCompanions = mergeExtractedCompanions(
+      serverCompanions,
+      fallbackCompanions
+    );
+    const explicitGuestsFromQuery = extractGuestCountFromQuery(query);
+    const resolvedGuests = resolveEffectiveGuestCount(
+      data.extractedGuests !== undefined && data.extractedGuests !== null
+        ? Math.max(data.extractedGuests, explicitGuestsFromQuery ?? 0)
+        : explicitGuestsFromQuery ?? extractedGuests,
+      resolvedCompanions
+    );
     const resolvedMealIntent =
       data.detectedMealIntent !== undefined
         ? data.detectedMealIntent

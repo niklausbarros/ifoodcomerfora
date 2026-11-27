@@ -14,6 +14,7 @@ import {
   Users,
   Share2,
   Trash2,
+  PanelRightClose,
 } from 'lucide-react';
 import type {
   AiSource,
@@ -45,6 +46,7 @@ interface LiveDataPanelProps {
   savedBenefits: SavedBenefit[];
   visitHistory: VisitHistoryRecord[];
   onClearVisitHistory?: () => void;
+  onMinimizeDesktop?: () => void;
   onCloseMobileDrawer?: () => void;
 }
 
@@ -60,6 +62,7 @@ export function LiveDataPanel({
   savedBenefits,
   visitHistory,
   onClearVisitHistory,
+  onMinimizeDesktop,
   onCloseMobileDrawer,
 }: LiveDataPanelProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -141,6 +144,20 @@ export function LiveDataPanel({
               </>
             )}
           </div>
+
+          {onMinimizeDesktop && (
+            <button
+              type="button"
+              data-testid="minimize-data-panel-button"
+              onClick={onMinimizeDesktop}
+              title="Minimizar painel Dados & Benefícios"
+              aria-label="Minimizar painel Dados e Benefícios"
+              className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#EA1D2C]/50 text-xs font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#1A1A1A] dark:hover:text-[#F4F4F5] transition-colors cursor-pointer whitespace-nowrap"
+            >
+              <PanelRightClose className="w-3.5 h-3.5" aria-hidden="true" />
+              <span>Minimizar</span>
+            </button>
+          )}
 
           {onCloseMobileDrawer && (
             <button

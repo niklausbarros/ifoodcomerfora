@@ -20,6 +20,7 @@ import {
 } from './src/utils/aiFallback.ts';
 import { extractGuestCountFromQuery } from './src/data/spGeo.ts';
 import {
+  mergeExtractedCompanions,
   resolveEffectiveGuestCount,
   sanitizeExtractedCompanions,
 } from './src/utils/companionExtractor.ts';
@@ -226,7 +227,11 @@ Regras estritas para "results":
 5. "destaqueVibe": rótulo curto (2 a 4 palavras, sem emojis).
 
 Regras estritas para "extractedCompanions":
-6. Leia o pedido do cliente com atenção e extraia APENAS nomes próprios reais de acompanhantes citados (ex: "vou jantar com o emanuel" -> [{"name":"Emanuel","restrictions":[]}]; "almoço com a Maria e o Pedro que é vegano" -> [{"name":"Maria","restrictions":[]},{"name":"Pedro","restrictions":["Vegano"]}]).
+6. Leia o pedido do cliente com atenção e extraia APENAS nomes próprios reais de acompanhantes citados após qualquer verbo de convite, companhia ou celebração. Exemplos:
+   - "quero levar o emanuel para jantar" -> [{"name":"Emanuel","restrictions":[]}]
+   - "aniversário da maria no itaim" -> [{"name":"Maria","restrictions":[]}]
+   - "almoço com o pedro (vegano) e a julia" -> [{"name":"Pedro","restrictions":["Vegano"]},{"name":"Julia","restrictions":[]}]
+   - "surpreender o emanuel e a thainá" -> [{"name":"Emanuel","restrictions":[]},{"name":"Thainá","restrictions":[]}]
 7. Capitalize corretamente a primeira letra de cada nome ("emanuel" -> "Emanuel").
 8. Para "restrictions" de cada acompanhante, use APENAS valores exatos desta lista quando citados para aquela pessoa: ["Sem glúten", "Sem lactose", "Vegano", "Vegetariano"]. Caso contrário, [].
 9. NUNCA confunda nomes de bairros, ruas, restaurantes ou tipos de comida com pessoas (ex: "Vila Olímpia", "Bela Vista", "Pinheiros", "Italiana" NÃO são acompanhantes).
@@ -288,10 +293,14 @@ Regras estritas para "extractedCompanions":
         detectedLocation
       );
 
-      // Prioritize Gemini's structured extractedCompanions when present
-      const finalCompanions = Array.isArray(parsed.extractedCompanions)
+      // Merge Gemini's structured companions with local deterministic extractor so Gemini returning [] NEVER wipes real names
+      const geminiCompanions = Array.isArray(parsed.extractedCompanions)
         ? sanitizeExtractedCompanions(parsed.extractedCompanions)
-        : fallbackCompanions;
+        : [];
+      const finalCompanions = mergeExtractedCompanions(
+        geminiCompanions,
+        fallbackCompanions
+      );
       const finalExtractedGuests = resolveEffectiveGuestCount(
         explicitGuestsFromQuery,
         finalCompanions

@@ -40,6 +40,10 @@ import type {
   Restaurant,
   VibeMatchResult,
 } from '../types/journey.ts';
+import {
+  extractCompanionsFromQuery,
+  mergeExtractedCompanions,
+} from '../utils/companionExtractor.ts';
 import { detectMealIntent } from '../utils/mealIntent.ts';
 import { LocationSelectorModal } from './LocationSelectorModal.tsx';
 import {
@@ -787,7 +791,10 @@ export function Act1Discovery({
           restaurant={selectedRestaurant}
           restrictions={restrictions}
           initialGuests={extractedGuests}
-          extractedCompanions={extractedCompanions}
+          extractedCompanions={mergeExtractedCompanions(
+            extractedCompanions,
+            extractCompanionsFromQuery(searchQuery)
+          )}
           detectedMealIntent={
             detectedMealIntent && detectedMealIntent.period !== 'indefinido'
               ? detectedMealIntent

@@ -1,5 +1,11 @@
 import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
-import { BarChart3, ChevronRight, AlertCircle, X } from 'lucide-react';
+import {
+  BarChart3,
+  ChevronRight,
+  AlertCircle,
+  X,
+  PanelRightOpen,
+} from 'lucide-react';
 import { AppHeader } from './components/AppHeader.tsx';
 import { Act1Discovery } from './components/Act1Discovery.tsx';
 import { Act2InHall } from './components/Act2InHall.tsx';
@@ -37,6 +43,10 @@ import {
   getCircadianModeFromHour,
   removeLastIdleGuest,
 } from './utils/metrics.ts';
+import {
+  extractCompanionsFromQuery,
+  mergeExtractedCompanions,
+} from './utils/companionExtractor.ts';
 import {
   clearAllPersistedData,
   loadJourneyState,
@@ -102,6 +112,15 @@ export default function App() {
   >(null);
   const [isGeneratingCampaign, setIsGeneratingCampaign] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  // Desktop right panel visibility: starts open on normal desktop visits, starts minimized on invite links (?code= or ?mesa=)
+  const [isDataPanelOpen, setIsDataPanelOpen] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return true;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('code') || params.has('mesa')) {
+      return false;
+    }
+    return true;
+  });
   const [welcomeModalOpen, setWelcomeModalOpen] = useState(false);
   const [joinedGuestNotice, setJoinedGuestNotice] = useState<string | null>(
     null
@@ -704,10 +723,14 @@ export default function App() {
 
   const handleConfirmReservation = useCallback(
     (restaurant: Restaurant, draft: ReservationDraftResult) => {
+      const effectiveCompanions = mergeExtractedCompanions(
+        journey.extractedCompanions,
+        extractCompanionsFromQuery(journey.searchQuery)
+      );
       const generatedGuests = buildInitialTableGuests(
         draft.guests,
         journey.restrictions,
-        journey.extractedCompanions
+        effectiveCompanions
       );
       const newReservation = {
         code: generateReservationCode(),
@@ -733,6 +756,7 @@ export default function App() {
       setJoinedGuestNotice(null);
       setJourney((prev) => ({
         ...prev,
+        extractedCompanions: effectiveCompanions,
         reservation: newReservation,
         activeGuestId: 'host',
         payFullTable: false,
@@ -748,7 +772,12 @@ export default function App() {
         )
       );
     },
-    [journey.restrictions, journey.extractedCompanions, runCloudWrite]
+    [
+      journey.restrictions,
+      journey.extractedCompanions,
+      journey.searchQuery,
+      runCloudWrite,
+    ]
   );
 
   const handleAddTableGuest = useCallback(() => {
@@ -1398,15 +1427,61 @@ export default function App() {
     [canAccessAct2, canAccessAct3]
   );
 
+  const activePanelBadgeCount = useMemo(() => {
+    const itemsTotal = journey.orderItems.reduce(
+      (sum, item) => sum + item.quantity,
+      0
+    );
+    return itemsTotal + journey.savedBenefits.length;
+  }, [journey.orderItems, journey.savedBenefits.length]);
+
   return (
     <div
       data-theme={circadianMode}
       className="min-h-screen bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#1A1A1A] dark:text-[#F4F4F5] transition-colors duration-500"
     >
+      {/* Floating Desktop Reopen Button when right Data Panel is minimized */}
+      {!isDataPanelOpen && (
+        <button
+          type="button"
+          data-testid="reopen-data-panel-button"
+          onClick={() => setIsDataPanelOpen(true)}
+          aria-label="Abrir painel Dados e Benefícios"
+          className="hidden lg:flex fixed top-5 right-5 z-40 items-center gap-2.5 h-11 px-4 rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white/95 dark:bg-[#18181B]/95 backdrop-blur-md text-xs font-display font-bold text-[#1A1A1A] dark:text-[#F4F4F5] shadow-lg shadow-black/8 dark:shadow-black/50 hover:border-[#EA1D2C]/60 hover:shadow-xl transition-all duration-300 cursor-pointer"
+        >
+          <PanelRightOpen
+            className="w-4 h-4 text-[#EA1D2C] shrink-0"
+            aria-hidden="true"
+          />
+          <span>Dados &amp; Benefícios</span>
+          {journey.reservation && cloudSyncStatus === 'cloud' && (
+            <span
+              data-testid="reopen-cloud-dot"
+              title="Mesa sincronizada na nuvem"
+              aria-label="Mesa sincronizada na nuvem"
+              className="w-2 h-2 rounded-full bg-emerald-500 shrink-0"
+            />
+          )}
+          {activePanelBadgeCount > 0 && (
+            <span
+              data-testid="reopen-panel-badge"
+              className="inline-flex items-center justify-center min-w-5 h-5 px-1.5 rounded-full bg-[#EA1D2C] text-white text-[11px] font-bold tabular-nums"
+            >
+              {activePanelBadgeCount}
+            </span>
+          )}
+        </button>
+      )}
+
       <div className="max-w-6xl mx-auto lg:px-8 lg:py-8">
-        <div className="flex flex-col lg:flex-row items-start justify-center gap-8">
+        <div className="flex flex-col lg:flex-row items-start justify-center gap-8 transition-all duration-300">
           {/* Primary Column: Mobile App Experience */}
-          <main className="w-full lg:max-w-md shrink-0 lg:rounded-3xl lg:border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] lg:bg-white lg:dark:bg-[#18181B] lg:shadow-xl lg:shadow-black/5 dark:lg:shadow-black/40 overflow-clip min-h-screen lg:min-h-[760px] flex flex-col transition-colors duration-500">
+          <main
+            data-testid="primary-mobile-shell"
+            className={`w-full lg:max-w-md shrink-0 lg:rounded-3xl lg:border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] lg:bg-white lg:dark:bg-[#18181B] lg:shadow-xl lg:shadow-black/5 dark:lg:shadow-black/40 overflow-clip min-h-screen lg:min-h-[760px] flex flex-col transition-all duration-500 ${
+              !isDataPanelOpen ? 'lg:mx-auto' : ''
+            }`}
+          >
             <AppHeader
               mode={circadianMode}
               onToggleMode={() =>
@@ -1595,22 +1670,28 @@ export default function App() {
             </div>
           </main>
 
-          {/* Desktop Side Column: Live Data & Metrics Panel */}
-          <div className="hidden lg:block flex-1 max-w-xl sticky top-8">
-            <LiveDataPanel
-              aiSource={journey.aiSource}
-              cloudSyncStatus={cloudSyncStatus}
-              activeAct={journey.activeAct}
-              payFullTable={journey.payFullTable}
-              reservation={journey.reservation}
-              orderItems={journey.orderItems}
-              tableReviews={journey.tableReviews}
-              lastCampaign={journey.lastCampaign}
-              savedBenefits={journey.savedBenefits}
-              visitHistory={journey.visitHistory}
-              onClearVisitHistory={handleClearVisitHistory}
-            />
-          </div>
+          {/* Desktop Side Column: Live Data & Metrics Panel (Collapsible) */}
+          {isDataPanelOpen && (
+            <div
+              data-testid="desktop-data-panel-column"
+              className="hidden lg:block flex-1 max-w-xl sticky top-8 transition-all duration-300"
+            >
+              <LiveDataPanel
+                aiSource={journey.aiSource}
+                cloudSyncStatus={cloudSyncStatus}
+                activeAct={journey.activeAct}
+                payFullTable={journey.payFullTable}
+                reservation={journey.reservation}
+                orderItems={journey.orderItems}
+                tableReviews={journey.tableReviews}
+                lastCampaign={journey.lastCampaign}
+                savedBenefits={journey.savedBenefits}
+                visitHistory={journey.visitHistory}
+                onClearVisitHistory={handleClearVisitHistory}
+                onMinimizeDesktop={() => setIsDataPanelOpen(false)}
+              />
+            </div>
+          )}
         </div>
       </div>
 

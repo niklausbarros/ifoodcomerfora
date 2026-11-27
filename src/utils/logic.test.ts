@@ -75,6 +75,8 @@ import {
 import {
   extractBudgetIntent,
   extractCompanionsFallback,
+  extractCompanionsFromQuery,
+  mergeExtractedCompanions,
   resolveEffectiveGuestCount,
   sanitizeExtractedCompanions,
 } from './companionExtractor.ts';
@@ -1420,6 +1422,98 @@ test('20. Cloud table reviews, consolidated table economics, and visit history m
     'Duplicate visit by reservationCode + guestName + couponCode must be deduplicated'
   );
 });
+
+test('21. Expanded Portuguese companion extraction (levar, niver, surpreender, eu e) & Gemini+local safety merge', () => {
+  // 1. Exact prompt scenario: "quero levar o emanuel para jantar" -> Emanuel (NEVER Ana)
+  const q1 = extractCompanionsFromQuery('quero levar o emanuel para jantar');
+  assert.deepEqual(q1, [{ name: 'Emanuel', restrictions: [] }]);
+  const guests1 = buildInitialTableGuests(
+    resolveEffectiveGuestCount(null, q1) ?? 2,
+    [],
+    q1
+  );
+  assert.equal(guests1.length, 2);
+  assert.equal(guests1[0].name, 'Você');
+  assert.equal(guests1[1].name, 'Emanuel');
+  assert.equal(getGuestInitials(guests1[1].name), 'EM');
+
+  // 2. Multiple names after "levar" + accented names
+  const q2 = extractCompanionsFromQuery('levar o emanuel e a thainá pra comer pizza');
+  assert.deepEqual(q2, [
+    { name: 'Emanuel', restrictions: [] },
+    { name: 'Thainá', restrictions: [] },
+  ]);
+
+  const q3 = extractCompanionsFromQuery('levar a maria e o joão no itaim');
+  assert.deepEqual(q3, [
+    { name: 'Maria', restrictions: [] },
+    { name: 'João', restrictions: [] },
+  ]);
+
+  // 3. Invitation / celebration / birthday / "eu e" patterns
+  assert.deepEqual(extractCompanionsFromQuery('aniversário da maria no itaim'), [
+    { name: 'Maria', restrictions: [] },
+  ]);
+  assert.deepEqual(extractCompanionsFromQuery('niver do emanuel na paulista'), [
+    { name: 'Emanuel', restrictions: [] },
+  ]);
+  assert.deepEqual(extractCompanionsFromQuery('surpreender o emanuel hoje'), [
+    { name: 'Emanuel', restrictions: [] },
+  ]);
+  assert.deepEqual(extractCompanionsFromQuery('convidar a sofia e o bruno para almoçar'), [
+    { name: 'Sofia', restrictions: [] },
+    { name: 'Bruno', restrictions: [] },
+  ]);
+  assert.deepEqual(extractCompanionsFromQuery('eu e o emanuel jantar'), [
+    { name: 'Emanuel', restrictions: [] },
+  ]);
+  assert.deepEqual(extractCompanionsFromQuery('almoço com o pedro (vegano) e a julia'), [
+    { name: 'Pedro', restrictions: ['Vegano'] },
+    { name: 'Julia', restrictions: [] },
+  ]);
+
+  // 4. Generic nouns / stop words / neighborhoods must NEVER become named companions
+  const negatives = [
+    'quero levar a família para jantar',
+    'levar minha namorada pra comer pizza',
+    'levar o esposo no itaim',
+    'convidar clientes para almoço na faria lima',
+    'chamar a galera e a equipe',
+    'surpreender alguém especial hoje',
+    'jantar com o pessoal do trabalho',
+    'almoço com o chefe na vila olímpia',
+  ];
+  for (const neg of negatives) {
+    assert.deepEqual(
+      extractCompanionsFromQuery(neg),
+      [],
+      `Expected [] for generic query: "${neg}"`
+    );
+  }
+
+  // 5. Safety merge: Gemini returning [] NEVER overwrites local extractor results
+  const mergedEmptyGemini = mergeExtractedCompanions([], q1);
+  assert.deepEqual(mergedEmptyGemini, [{ name: 'Emanuel', restrictions: [] }]);
+
+  // 6. Case/accent-insensitive dedup + restriction union
+  const mergedDup = mergeExtractedCompanions(
+    [{ name: 'emanuel', restrictions: ['Sem lactose'] }],
+    [{ name: 'Emanuel', restrictions: ['Sem glúten'] }, { name: 'Thainá', restrictions: [] }]
+  );
+  assert.equal(mergedDup.length, 2);
+  assert.equal(mergedDup[0].name, 'Emanuel');
+  assert.deepEqual(mergedDup[0].restrictions, ['Sem lactose', 'Sem glúten']);
+  assert.equal(mergedDup[1].name, 'Thainá');
+
+  // 7. Extra seats beyond 1 + companions fill with non-colliding defaults without displacing Emanuel
+  const guests4 = buildInitialTableGuests(4, [], q1);
+  assert.equal(guests4.length, 4);
+  assert.equal(guests4[0].name, 'Você');
+  assert.equal(guests4[1].name, 'Emanuel');
+  assert.notEqual(guests4[2].name, 'Emanuel');
+  assert.notEqual(guests4[3].name, 'Emanuel');
+});
+
 
 
 
