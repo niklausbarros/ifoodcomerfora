@@ -1,0 +1,8 @@
+{
+  "name": "iFood Comer Fora — Jornada Assistida por IA",
+  "description": "Protótipo funcional de ponta a ponta para descoberta por vibe, modo salão com sommelier digital e CRM hiperpersonalizado pós-visita.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

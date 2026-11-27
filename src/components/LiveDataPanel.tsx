@@ -1,0 +1,521 @@
+import { useState, useMemo } from 'react';
+import {
+  CalendarCheck2,
+  TrendingUp,
+  Gift,
+  History,
+  Copy,
+  Check,
+  Star,
+  Cpu,
+  ShieldAlert,
+  X,
+  Calculator,
+  Users,
+  Share2,
+} from 'lucide-react';
+import type {
+  AiSource,
+  CloudSyncStatus,
+  CrmCampaign,
+  JourneyAct,
+  OrderItem,
+  Reservation,
+  SavedBenefit,
+  VisitHistoryRecord,
+} from '../types/journey.ts';
+import {
+  calculateOrderMetrics,
+  calculateTableSplit,
+  formatBRL,
+} from '../utils/metrics.ts';
+
+interface LiveDataPanelProps {
+  aiSource: AiSource;
+  cloudSyncStatus: CloudSyncStatus;
+  activeAct?: JourneyAct;
+  payFullTable?: boolean;
+  reservation: Reservation | null;
+  orderItems: OrderItem[];
+  lastCampaign: CrmCampaign | null;
+  savedBenefits: SavedBenefit[];
+  visitHistory: VisitHistoryRecord[];
+  onCloseMobileDrawer?: () => void;
+}
+
+export function LiveDataPanel({
+  aiSource,
+  cloudSyncStatus,
+  activeAct,
+  payFullTable = false,
+  reservation,
+  orderItems,
+  lastCampaign,
+  savedBenefits,
+  visitHistory,
+  onCloseMobileDrawer,
+}: LiveDataPanelProps) {
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const metrics = useMemo(
+    () => calculateOrderMetrics(orderItems),
+    [orderItems]
+  );
+  const tableGuests = useMemo(
+    () => reservation?.tableGuests ?? [],
+    [reservation?.tableGuests]
+  );
+  const isCollaborative = tableGuests.length >= 2;
+  const split = useMemo(
+    () => (isCollaborative ? calculateTableSplit(orderItems, tableGuests) : null),
+    [isCollaborative, orderItems, tableGuests]
+  );
+
+  const baseRatio =
+    metrics.finalTicket > 0 ? Math.round((metrics.baseTicket / metrics.finalTicket) * 100) : 0;
+  const aiRatio = metrics.finalTicket > 0 ? 100 - baseRatio : 0;
+
+  // Show business return calculation from current generated coupon or most recently saved coupon
+  const activeEconomics =
+    lastCampaign?.economics ?? savedBenefits[0]?.economics ?? null;
+  const activeCouponRestaurant =
+    lastCampaign && reservation
+      ? reservation.restaurantName
+      : savedBenefits[0]?.restaurantName ?? null;
+
+  const handleCopy = (id: string, code: string) => {
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(code).catch(() => {});
+    }
+    setCopiedId(id);
+    setTimeout(() => setCopiedId(null), 1800);
+  };
+
+  return (
+    <aside
+      aria-label="Painel de Dados e Métricas ao Vivo"
+      data-testid="live-data-panel"
+      className="space-y-4"
+    >
+      {/* Panel Header + Discreet AI Mode Indicator */}
+      <div className="flex items-center justify-between gap-3">
+        <div>
+          <h2 className="font-display text-lg font-bold text-[#1A1A1A] dark:text-[#F4F4F5] leading-tight">
+            Painel de Dados &amp; Métricas ao Vivo
+          </h2>
+          <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] mt-0.5">
+            Persistência em tempo real (localStorage) e impacto de negócio
+          </p>
+        </div>
+        <div className="flex items-center gap-2 shrink-0">
+          <div
+            data-testid="ai-source-indicator"
+            className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg border whitespace-nowrap ${
+              aiSource === 'gemini'
+                ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                : 'border-amber-200 dark:border-amber-900/60 bg-amber-50 dark:bg-amber-950/30 text-amber-800 dark:text-amber-300'
+            }`}
+          >
+            {aiSource === 'gemini' ? (
+              <>
+                <Cpu className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>IA Gemini Ativa</span>
+              </>
+            ) : (
+              <>
+                <ShieldAlert className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Modo Contingência Local</span>
+              </>
+            )}
+          </div>
+
+          {onCloseMobileDrawer && (
+            <button
+              type="button"
+              onClick={onCloseMobileDrawer}
+              aria-label="Fechar painel Dados e Benefícios"
+              className="w-10 h-10 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] flex items-center justify-center text-[#1A1A1A] dark:text-[#F4F4F5] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* 1. Active Reservation (localStorage) */}
+      <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-2.5 transition-colors duration-500">
+        <div className="flex items-center justify-between gap-2 flex-wrap">
+          <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+            <CalendarCheck2 className="w-4 h-4 text-[#EA1D2C]" aria-hidden="true" />
+            <span>Reserva ativa</span>
+          </h3>
+          <div className="flex items-center gap-2">
+            {reservation && (
+              <span
+                data-testid="panel-cloud-sync-badge"
+                className={`inline-flex items-center gap-1 text-[10px] font-medium px-2 py-0.5 rounded-full border whitespace-nowrap ${
+                  cloudSyncStatus === 'cloud'
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                    : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#6B7280] dark:text-[#A1A1AA]'
+                }`}
+              >
+                <span aria-hidden="true">
+                  {cloudSyncStatus === 'cloud' ? '🟢' : '⚪'}
+                </span>
+                <span>
+                  {cloudSyncStatus === 'cloud'
+                    ? 'Mesa ao vivo (nuvem)'
+                    : 'Modo local'}
+                </span>
+              </span>
+            )}
+            <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+              {reservation ? reservation.code : 'Aguardando Ato 1'}
+            </span>
+          </div>
+        </div>
+
+        {reservation ? (
+          <div className="space-y-1.5 text-xs">
+            <p className="font-display text-sm font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
+              {reservation.restaurantName}
+            </p>
+            <p className="text-[#6B7280] dark:text-[#A1A1AA]">
+              {reservation.neighborhood} · {reservation.timeSlot} · {reservation.guests}{' '}
+              {reservation.guests === 1 ? 'pessoa' : 'pessoas'}
+            </p>
+            <p className="text-[#6B7280] dark:text-[#A1A1AA]">
+              Restrições:{' '}
+              <span className="text-[#1A1A1A] dark:text-[#E4E4E7] font-medium">
+                {reservation.restrictions.length > 0
+                  ? reservation.restrictions.join(' · ')
+                  : 'Nenhuma informada'}
+              </span>
+            </p>
+          </div>
+        ) : (
+          <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
+            Busque entre os 160 restaurantes parceiros e confirme sua mesa para gravar a reserva e
+            herdar restrições para a aba No Salão.
+          </p>
+        )}
+      </div>
+
+      {/* 1.5. Viral Effect & Per-Person Split (Collaborative Tables >= 2 guests) */}
+      {reservation && isCollaborative && split && (
+        <div
+          data-testid="viral-effect-card"
+          className="rounded-2xl border border-emerald-200 dark:border-emerald-900/60 bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+              <Share2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+              <span>Efeito Viral (Mesa Colaborativa)</span>
+            </h3>
+            <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+              {tableGuests.length}x alcance
+            </span>
+          </div>
+
+          <div className="grid grid-cols-2 gap-2.5">
+            <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25">
+              <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                Conversão da mesa
+              </p>
+              <p className="font-display text-xs font-extrabold text-emerald-700 dark:text-emerald-400 mt-0.5 tabular-nums">
+                1 reserva → {tableGuests.length} pessoas usando o Comer Fora
+              </p>
+            </div>
+            <div className="p-2.5 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F]">
+              <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
+                Potencial de novos contatos no CRM
+              </p>
+              <p className="font-display text-xs font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] mt-0.5 tabular-nums">
+                +{tableGuests.length - 1}{' '}
+                {tableGuests.length - 1 === 1 ? 'amigo convidado' : 'amigos convidados'}
+              </p>
+            </div>
+          </div>
+
+          <div className="pt-2 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-1.5">
+            <p className="text-[11px] font-semibold text-[#6B7280] dark:text-[#A1A1AA] flex items-center gap-1.5">
+              <Users className="w-3.5 h-3.5 text-[#EA1D2C]" aria-hidden="true" />
+              <span>Divisão da Conta por Pessoa</span>
+            </p>
+            <div className="flex flex-wrap gap-1.5 text-xs tabular-nums">
+              {split.byGuest.map((row) => (
+                <span
+                  key={row.guestId}
+                  data-testid={`panel-split-${row.guestId}`}
+                  className="px-2 py-1 rounded-lg bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#E4E4E7]"
+                >
+                  <span className="font-semibold">{row.name}:</span>{' '}
+                  {formatBRL(row.totalShare)}
+                </span>
+              ))}
+              {split.sharedTotal > 0 && (
+                <span
+                  data-testid="panel-split-shared"
+                  className="px-2 py-1 rounded-lg bg-[#EA1D2C]/10 border border-[#EA1D2C]/25 text-[#EA1D2C] font-semibold"
+                >
+                  Mesa (dividido): {formatBRL(split.sharedTotal)}
+                </span>
+              )}
+            </div>
+            {activeAct === 3 && payFullTable && (
+              <p
+                data-testid="panel-pay-full-table-note"
+                className="text-[11px] font-semibold text-[#EA1D2C] pt-1 tabular-nums"
+              >
+                Pagamento unificado ativo: {formatBRL(split.tableTotal)} (conta toda)
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 2. Live Order & AI Upsell Metrics */}
+      <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3.5 transition-colors duration-500">
+        <div className="flex items-center justify-between">
+          <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+            <TrendingUp className="w-4 h-4 text-[#EA1D2C]" aria-hidden="true" />
+            <span>Métricas da comanda</span>
+          </h3>
+          <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+            {metrics.totalItems} {metrics.totalItems === 1 ? 'item' : 'itens'}
+          </span>
+        </div>
+
+        <div className="grid grid-cols-3 gap-2.5">
+          <div className="p-3 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F]">
+            <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">Ticket base</p>
+            <p
+              data-testid="metric-base-ticket"
+              className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums mt-0.5"
+            >
+              {formatBRL(metrics.baseTicket)}
+            </p>
+          </div>
+
+          <div className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25">
+            <p className="text-[11px] text-emerald-800 dark:text-emerald-300">Upsell via IA</p>
+            <p
+              data-testid="metric-ai-upsell"
+              className="font-display text-base font-bold text-emerald-700 dark:text-emerald-400 tabular-nums mt-0.5"
+            >
+              +{formatBRL(metrics.aiUpsellAmount)}
+            </p>
+            <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+              +{metrics.aiUpsellPercent}%
+            </p>
+          </div>
+
+          <div className="p-3 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F]">
+            <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
+              {isCollaborative ? 'Total da mesa' : 'Ticket final'}
+            </p>
+            <p
+              data-testid="metric-final-ticket"
+              className="font-display text-base font-extrabold text-[#EA1D2C] tabular-nums mt-0.5"
+            >
+              {formatBRL(split ? split.tableTotal : metrics.finalTicket)}
+            </p>
+          </div>
+        </div>
+
+        {/* Composition Bar */}
+        <div className="space-y-1.5">
+          <div className="h-2 w-full rounded-full bg-[#FAF9F6] dark:bg-[#0D0D0F] overflow-hidden flex">
+            {baseRatio > 0 && (
+              <div
+                style={{ width: `${baseRatio}%` }}
+                className="h-full bg-[#1A1A1A] dark:bg-[#71717A] transition-all duration-300"
+              />
+            )}
+            {aiRatio > 0 && (
+              <div
+                style={{ width: `${aiRatio}%` }}
+                className="h-full bg-emerald-600 dark:bg-emerald-500 transition-all duration-300"
+              />
+            )}
+          </div>
+          <div className="flex items-center justify-between text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+            <span>Base ({baseRatio}%)</span>
+            <span>Incremento Dica da Casa ({aiRatio}%)</span>
+          </div>
+        </div>
+      </div>
+
+      {/* 3. Business Return Economics (Gasto Hoje vs Custo Máximo do Cupom vs Receita Incremental Estimada) */}
+      {activeEconomics && (
+        <div
+          data-testid="coupon-business-economics"
+          className="rounded-2xl border border-[#EA1D2C]/30 bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+              <Calculator className="w-4 h-4 text-[#EA1D2C]" aria-hidden="true" />
+              <span>Viabilidade do Cupom ({activeEconomics.discountPercent}% OFF)</span>
+            </h3>
+            {activeCouponRestaurant && (
+              <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] truncate max-w-[140px]">
+                {activeCouponRestaurant}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-3 gap-2.5">
+            <div className="p-2.5 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F]">
+              <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">Gasto Hoje</p>
+              <p className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums mt-0.5">
+                {formatBRL(activeEconomics.spentToday)}
+              </p>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-amber-50/70 dark:bg-amber-950/25">
+              <p className="text-[11px] text-amber-800 dark:text-amber-300">
+                Custo Máx. Cupom
+              </p>
+              <p className="font-display text-sm font-bold text-amber-800 dark:text-amber-300 tabular-nums mt-0.5">
+                -{formatBRL(activeEconomics.maxCouponCost)}
+              </p>
+            </div>
+
+            <div className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/25">
+              <p className="text-[11px] text-emerald-800 dark:text-emerald-300">
+                Receita na Volta
+              </p>
+              <p className="font-display text-sm font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums mt-0.5">
+                +{formatBRL(activeEconomics.estimatedIncrementalReturn)}
+              </p>
+            </div>
+          </div>
+
+          <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
+            Regra determinística: com {activeEconomics.discountPercent}% OFF (teto{' '}
+            {formatBRL(activeEconomics.maxCouponCost)}), o desconto estimado no retorno é de{' '}
+            <strong className="text-[#1A1A1A] dark:text-[#E4E4E7] tabular-nums">
+              {formatBRL(activeEconomics.expectedDiscountOnReturn)}
+            </strong>
+            , gerando retorno líquido positivo para o restaurante.
+          </p>
+        </div>
+      )}
+
+      {/* 4. Giftback Benefits Wallet */}
+      <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500">
+        <div className="flex items-center justify-between">
+          <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+            <Gift className="w-4 h-4 text-[#EA1D2C]" aria-hidden="true" />
+            <span>Carteira de Benefícios (Cupons)</span>
+          </h3>
+          <span className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+            {savedBenefits.length}
+          </span>
+        </div>
+
+        {savedBenefits.length === 0 ? (
+          <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
+            Conclua a avaliação no Ato 3 para gerar o cupomzinho com regra de margem e salvá-lo
+            nesta carteira persistente.
+          </p>
+        ) : (
+          <ul className="space-y-2.5" data-testid="wallet-benefits-list">
+            {savedBenefits.map((benefit) => (
+              <li
+                key={benefit.id}
+                className="p-3 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] space-y-1.5"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
+                    {benefit.restaurantName}
+                  </span>
+                  <span
+                    className={`text-[11px] font-semibold shrink-0 tabular-nums ${
+                      benefit.tipo === 'fidelizacao'
+                        ? 'text-emerald-700 dark:text-emerald-400'
+                        : 'text-rose-700 dark:text-rose-400'
+                    }`}
+                  >
+                    {benefit.discountPercent}% OFF ·{' '}
+                    {benefit.tipo === 'fidelizacao' ? 'Fidelidade' : 'Recuperação'}
+                  </span>
+                </div>
+                <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-snug">
+                  {benefit.beneficioResumo}
+                </p>
+                <div className="flex items-center justify-between pt-1">
+                  <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
+                    Validade: {benefit.validadeDias} dias · {benefit.janelaEnvio}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy(benefit.id, benefit.codigoCupom)}
+                    className="inline-flex items-center gap-1 text-xs font-bold text-[#EA1D2C] hover:underline cursor-pointer tabular-nums"
+                  >
+                    <span>{benefit.codigoCupom}</span>
+                    {copiedId === benefit.id ? (
+                      <Check className="w-3 h-3 text-emerald-600" aria-hidden="true" />
+                    ) : (
+                      <Copy className="w-3 h-3" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+
+      {/* 5. Visit History */}
+      <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500">
+        <div className="flex items-center justify-between">
+          <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+            <History className="w-4 h-4 text-[#EA1D2C]" aria-hidden="true" />
+            <span>Histórico de visitas</span>
+          </h3>
+          <span className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+            {visitHistory.length}
+          </span>
+        </div>
+
+        {visitHistory.length === 0 ? (
+          <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
+            Suas visitas concluídas ficam gravadas aqui mesmo após recarregar a página.
+          </p>
+        ) : (
+          <ul
+            className="divide-y divide-[#E8E6E1] dark:divide-[#27272A]"
+            data-testid="visit-history-list"
+          >
+            {visitHistory.map((visit) => (
+              <li key={visit.id} className="py-2.5 first:pt-0 last:pb-0 space-y-1">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-display text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
+                    {visit.restaurantName}
+                  </span>
+                  <span className="inline-flex items-center gap-0.5 text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums shrink-0">
+                    <Star className="w-3 h-3 fill-amber-400 text-amber-400" aria-hidden="true" />
+                    <span>{visit.rating}.0</span>
+                  </span>
+                </div>
+                <div className="flex items-center justify-between text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                  <span>
+                    {visit.date} · {visit.itemsCount} itens
+                  </span>
+                  <span>
+                    {formatBRL(visit.finalTicket)}
+                    {visit.aiUpsellPercent > 0 && (
+                      <strong className="text-emerald-700 dark:text-emerald-400 ml-1">
+                        (+{visit.aiUpsellPercent}% IA)
+                      </strong>
+                    )}
+                  </span>
+                </div>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </aside>
+  );
+}

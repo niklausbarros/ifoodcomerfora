@@ -1,0 +1,1515 @@
+import { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import { BarChart3, ChevronRight, AlertCircle, X } from 'lucide-react';
+import { AppHeader } from './components/AppHeader.tsx';
+import { Act1Discovery } from './components/Act1Discovery.tsx';
+import { Act2InHall } from './components/Act2InHall.tsx';
+import { Act3PostVisit } from './components/Act3PostVisit.tsx';
+import { LiveDataPanel } from './components/LiveDataPanel.tsx';
+import { GuestWelcomeModal } from './components/GuestWelcomeModal.tsx';
+import type { ReservationDraftResult } from './components/ReservationModal.tsx';
+import {
+  requestCrmCampaign,
+  requestSommelierPairing,
+  requestVibeSearch,
+} from './services/aiClient.ts';
+import type {
+  CircadianMode,
+  CloudSyncStatus,
+  DietaryRestriction,
+  JourneyAct,
+  MenuItem,
+  OrderItem,
+  PersistedJourneyState,
+  Restaurant,
+  SavedBenefit,
+  TableGuest,
+  VisitHistoryRecord,
+} from './types/journey.ts';
+import {
+  addTableGuest,
+  buildInitialTableGuests,
+  calculateOrderMetrics,
+  calculateTableSplit,
+  generateReservationCode,
+  getCircadianModeFromHour,
+  removeLastIdleGuest,
+} from './utils/metrics.ts';
+import {
+  clearAllPersistedData,
+  loadJourneyState,
+  resetCurrentJourneyOnly,
+  saveJourneyState,
+} from './utils/storage.ts';
+import {
+  buildTableInvitePayloadFromState,
+  decodeTableInvite,
+  encodeTableInvite,
+  hydrateInvitePayload,
+} from './utils/tableInvite.ts';
+import {
+  broadcastTableUpdate,
+  createTabSenderId,
+  readLatestTableSnapshot,
+  subscribeTableUpdates,
+} from './utils/tableSync.ts';
+import {
+  buildCloudTablePayload,
+  computeTableSyncSignature,
+  fetchLiveTable,
+  getCloudOrderItemKey,
+  syncCreateOrUpdateTable,
+  syncRemoveGuest,
+  syncRemoveItem,
+  syncUpsertGuest,
+  syncUpsertItem,
+} from './services/tableSync.ts';
+
+function clearMesaQueryParam(): void {
+  if (typeof window === 'undefined' || !window.history) return;
+  const params = new URLSearchParams(window.location.search);
+  if (params.has('mesa') || params.has('code')) {
+    window.history.replaceState({}, '', window.location.pathname);
+  }
+}
+
+export default function App() {
+  // Circadian theme initialized from device local hour (06:00-17:59 Day, 18:00-05:59 Night)
+  const [circadianMode, setCircadianMode] = useState<CircadianMode>(() =>
+    getCircadianModeFromHour(new Date().getHours())
+  );
+
+  // Journey state hydrated from localStorage
+  const [journey, setJourney] = useState<PersistedJourneyState>(() =>
+    loadJourneyState()
+  );
+
+  // Transient UI states
+  const [isSearching, setIsSearching] = useState(false);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [isLoadingSommelier, setIsLoadingSommelier] = useState(false);
+  const [sommelierSheetOpen, setSommelierSheetOpen] = useState(false);
+  const [sommelierTriggerDishName, setSommelierTriggerDishName] = useState<
+    string | null
+  >(null);
+  const [isGeneratingCampaign, setIsGeneratingCampaign] = useState(false);
+  const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [welcomeModalOpen, setWelcomeModalOpen] = useState(false);
+  const [joinedGuestNotice, setJoinedGuestNotice] = useState<string | null>(
+    null
+  );
+  const [inviteErrorToast, setInviteErrorToast] = useState<string | null>(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('local');
+
+  const lastSommelierKeyRef = useRef<string>('');
+  const processedDeepLinkRef = useRef(false);
+  const tabSenderIdRef = useRef<string>(createTabSenderId());
+  const shouldBroadcastSyncRef = useRef(false);
+  const journeyRef = useRef<PersistedJourneyState>(journey);
+  journeyRef.current = journey;
+  const pendingCloudWritesRef = useRef(0);
+  const lastLocalMutationSeqRef = useRef(0);
+  const nameSyncTimersRef = useRef<Map<string, ReturnType<typeof setTimeout>>>(
+    new Map()
+  );
+
+  useEffect(() => {
+    const timers = nameSyncTimersRef.current;
+    return () => {
+      for (const timer of timers.values()) {
+        clearTimeout(timer);
+      }
+      timers.clear();
+    };
+  }, []);
+
+  const runCloudWrite = useCallback(async (task: () => Promise<boolean>) => {
+    pendingCloudWritesRef.current += 1;
+    lastLocalMutationSeqRef.current += 1;
+    try {
+      const ok = await task();
+      setCloudSyncStatus(ok ? 'cloud' : 'local');
+    } catch {
+      setCloudSyncStatus('local');
+    } finally {
+      pendingCloudWritesRef.current = Math.max(
+        0,
+        pendingCloudWritesRef.current - 1
+      );
+    }
+  }, []);
+
+  // Inspect ?code=...&mesa=... deep link on first mount (cloud-first, &mesa= fallback)
+  useEffect(() => {
+    if (processedDeepLinkRef.current || typeof window === 'undefined') return;
+
+    const params = new URLSearchParams(window.location.search);
+    const codeParam = params.get('code')?.trim() ?? '';
+    const mesaParam = params.get('mesa');
+    if (!codeParam && !mesaParam) {
+      processedDeepLinkRef.current = true;
+      return;
+    }
+
+    let cancelled = false;
+
+    const hydrateFromDeepLink = async () => {
+      const decoded = mesaParam ? decodeTableInvite(mesaParam) : null;
+      const hydratedFallback = decoded ? hydrateInvitePayload(decoded) : null;
+      const targetCode = codeParam || hydratedFallback?.reservation.code || '';
+
+      // 1. Try loading the freshest live table directly from Firebase RTDB
+      if (targetCode) {
+        const cloudRes = await fetchLiveTable(targetCode);
+        if (cancelled) return;
+
+        if (cloudRes.ok && cloudRes.table) {
+          processedDeepLinkRef.current = true;
+          setCloudSyncStatus('cloud');
+          lastSommelierKeyRef.current = '';
+          shouldBroadcastSyncRef.current = false;
+          setJourney((prev) => ({
+            ...prev,
+            reservation: cloudRes.table!.reservation,
+            orderItems: cloudRes.table!.tableItems,
+            activeAct: 2,
+            activeGuestId: cloudRes.table!.guests[0]?.id ?? 'host',
+            payFullTable: false,
+            sommelierRecommendation: null,
+            lastCampaign: null,
+          }));
+          setSommelierSheetOpen(false);
+          setWelcomeModalOpen(true);
+          clearMesaQueryParam();
+          return;
+        }
+
+        setCloudSyncStatus(cloudRes.ok ? 'cloud' : 'local');
+      }
+
+      if (cancelled) return;
+      processedDeepLinkRef.current = true;
+
+      // 2. Fallback to ?mesa= encoded payload (merged with local browser snapshot if available)
+      if (!hydratedFallback) {
+        setInviteErrorToast(
+          'Ops, esse convite expirou ou está incompleto. Escolha um restaurante abaixo.'
+        );
+        setJourney((prev) => ({
+          ...prev,
+          activeAct: 1,
+        }));
+        clearMesaQueryParam();
+        return;
+      }
+
+      const liveSnapshot = readLatestTableSnapshot(hydratedFallback.reservation.code);
+      const mergedGuests =
+        liveSnapshot && liveSnapshot.tableGuests.length > 0
+          ? liveSnapshot.tableGuests
+          : hydratedFallback.reservation.tableGuests;
+      const mergedItems =
+        liveSnapshot && liveSnapshot.orderItems.length >= hydratedFallback.orderItems.length
+          ? liveSnapshot.orderItems
+          : hydratedFallback.orderItems;
+
+      const finalReservation = {
+        ...hydratedFallback.reservation,
+        guests: mergedGuests.length,
+        tableGuests: mergedGuests,
+      };
+
+      lastSommelierKeyRef.current = '';
+      shouldBroadcastSyncRef.current = false;
+      setJourney((prev) => ({
+        ...prev,
+        reservation: finalReservation,
+        orderItems: mergedItems,
+        activeAct: 2,
+        activeGuestId: mergedGuests[0]?.id ?? 'host',
+        payFullTable: false,
+        sommelierRecommendation: null,
+        lastCampaign: null,
+      }));
+      setSommelierSheetOpen(false);
+      setWelcomeModalOpen(true);
+      clearMesaQueryParam();
+
+      // Seed Firebase RTDB in background if table wasn't stored there yet
+      void runCloudWrite(() =>
+        syncCreateOrUpdateTable(
+          finalReservation.code,
+          buildCloudTablePayload(finalReservation, mergedItems)
+        )
+      );
+    };
+
+    void hydrateFromDeepLink();
+    return () => {
+      cancelled = true;
+    };
+  }, [runCloudWrite]);
+
+  // Live Cross-Tab Synchronization: subscribe to BroadcastChannel('ifood_comer_fora_mesa') + storage events
+  const activeReservationCode = journey.reservation?.code ?? '';
+  useEffect(() => {
+    if (!activeReservationCode) return;
+    return subscribeTableUpdates(
+      activeReservationCode,
+      tabSenderIdRef.current,
+      (snapshot) => {
+        shouldBroadcastSyncRef.current = false;
+        setJourney((prev) => {
+          if (!prev.reservation || prev.reservation.code !== snapshot.reservationCode) {
+            return prev;
+          }
+          const nextGuests =
+            snapshot.tableGuests.length > 0
+              ? snapshot.tableGuests
+              : prev.reservation.tableGuests;
+          const activeStillExists = nextGuests.some(
+            (g) => g.id === prev.activeGuestId
+          );
+          return {
+            ...prev,
+            reservation: {
+              ...prev.reservation,
+              guests: nextGuests.length,
+              tableGuests: nextGuests,
+            },
+            orderItems: snapshot.orderItems,
+            activeGuestId: activeStillExists ? prev.activeGuestId : nextGuests[0].id,
+          };
+        });
+      }
+    );
+  }, [activeReservationCode]);
+
+  // Broadcast local table mutations (items or guests) immediately to any other open tab on the same reservationCode
+  useEffect(() => {
+    if (!shouldBroadcastSyncRef.current || !journey.reservation) return;
+    shouldBroadcastSyncRef.current = false;
+    broadcastTableUpdate(
+      journey.reservation.code,
+      journey.orderItems,
+      journey.reservation.tableGuests,
+      tabSenderIdRef.current
+    );
+  }, [
+    journey.reservation,
+    journey.orderItems,
+  ]);
+
+  // Lightweight 2-second cloud polling while active in Act 2 (No Salão) or Act 3 (before coupon generation)
+  const shouldPollCloud =
+    Boolean(activeReservationCode) &&
+    (journey.activeAct === 2 ||
+      (journey.activeAct === 3 && !journey.lastCampaign));
+
+  useEffect(() => {
+    if (!shouldPollCloud || !activeReservationCode) return;
+
+    let cancelled = false;
+    let inFlight = false;
+    let seededMissingTable = false;
+
+    const pollOnce = async () => {
+      if (cancelled || inFlight || pendingCloudWritesRef.current > 0) return;
+      inFlight = true;
+      const seqAtStart = lastLocalMutationSeqRef.current;
+
+      try {
+        const res = await fetchLiveTable(activeReservationCode);
+        if (cancelled) return;
+
+        setCloudSyncStatus(res.ok ? 'cloud' : 'local');
+        if (!res.ok) return;
+
+        // If user clicked something locally while GET was in-flight, ignore stale response
+        if (
+          seqAtStart !== lastLocalMutationSeqRef.current ||
+          pendingCloudWritesRef.current > 0
+        ) {
+          return;
+        }
+
+        const current = journeyRef.current;
+        if (!current.reservation || current.reservation.code !== activeReservationCode) {
+          return;
+        }
+
+        if (!res.table) {
+          // Table not yet created on RTDB (e.g. restored from localStorage): seed once
+          if (!seededMissingTable) {
+            seededMissingTable = true;
+            void runCloudWrite(() =>
+              syncCreateOrUpdateTable(
+                activeReservationCode,
+                buildCloudTablePayload(current.reservation!, current.orderItems)
+              )
+            );
+          }
+          return;
+        }
+
+        const localSig = computeTableSyncSignature(
+          current.reservation.tableGuests,
+          current.orderItems
+        );
+        const remoteSig = computeTableSyncSignature(
+          res.table.guests,
+          res.table.tableItems
+        );
+
+        if (localSig !== remoteSig) {
+          shouldBroadcastSyncRef.current = false;
+          setJourney((prev) => {
+            if (!prev.reservation || prev.reservation.code !== activeReservationCode) {
+              return prev;
+            }
+            const nextGuests =
+              res.table!.guests.length > 0
+                ? res.table!.guests
+                : prev.reservation.tableGuests;
+            const activeStillExists = nextGuests.some(
+              (g) => g.id === prev.activeGuestId
+            );
+            const hostGuest = nextGuests.find((g) => g.isHost);
+            return {
+              ...prev,
+              reservation: {
+                ...prev.reservation,
+                guests: nextGuests.length,
+                tableGuests: nextGuests,
+                restrictions: hostGuest
+                  ? [...hostGuest.restrictions]
+                  : prev.reservation.restrictions,
+              },
+              orderItems: res.table!.tableItems,
+              activeGuestId: activeStillExists
+                ? prev.activeGuestId
+                : nextGuests[0].id,
+            };
+          });
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void pollOnce();
+    const intervalId = setInterval(() => {
+      void pollOnce();
+    }, 2000);
+
+    return () => {
+      cancelled = true;
+      clearInterval(intervalId);
+    };
+  }, [shouldPollCloud, activeReservationCode, runCloudWrite]);
+
+  // Sync Tailwind v4 .dark class on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (circadianMode === 'night') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+  }, [circadianMode]);
+
+  // Persist journey state to localStorage on every update
+  useEffect(() => {
+    saveJourneyState(journey);
+  }, [journey]);
+
+  // Reset viewport scroll cleanly when switching between Acts or revealing confirmation/coupon screens
+  useEffect(() => {
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }, [
+    journey.activeAct,
+    Boolean(journey.reservation),
+    Boolean(journey.lastCampaign),
+  ]);
+
+  // Resolve active table guest (defaults to host 'Você')
+  const tableGuests: TableGuest[] = useMemo(() => {
+    if (!journey.reservation) return [];
+    if (journey.reservation.tableGuests?.length > 0) {
+      return journey.reservation.tableGuests;
+    }
+    return buildInitialTableGuests(
+      journey.reservation.guests,
+      journey.reservation.restrictions
+    );
+  }, [journey.reservation]);
+
+  const activeGuest: TableGuest = useMemo(() => {
+    return (
+      tableGuests.find((g) => g.id === journey.activeGuestId) ??
+      tableGuests[0] ?? {
+        id: 'host',
+        name: 'Você',
+        isHost: true,
+        restrictions: journey.reservation?.restrictions ?? [],
+      }
+    );
+  }, [tableGuests, journey.activeGuestId, journey.reservation]);
+
+  // Trigger Dica da Casa aware of active participant, their dishes, and their individual restrictions
+  const activeGuestMainDishIds = useMemo(
+    () =>
+      journey.orderItems
+        .filter(
+          (item) =>
+            (item.category === 'Destaque' || item.category === 'Prato') &&
+            (item.orderedByGuestId === activeGuest.id || item.sharedWithTable)
+        )
+        .map((item) => item.menuItemId)
+        .sort((a, b) => a - b),
+    [journey.orderItems, activeGuest.id]
+  );
+
+  const tableMainDishIds = useMemo(
+    () =>
+      journey.orderItems
+        .filter(
+          (item) => item.category === 'Destaque' || item.category === 'Prato'
+        )
+        .map((item) => item.menuItemId)
+        .sort((a, b) => a - b),
+    [journey.orderItems]
+  );
+
+  const effectiveSommelierDishIds =
+    activeGuestMainDishIds.length > 0
+      ? activeGuestMainDishIds
+      : tableMainDishIds;
+
+  const tableDishNames = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          journey.orderItems
+            .filter(
+              (item) =>
+                item.category === 'Destaque' || item.category === 'Prato'
+            )
+            .map((item) => item.name)
+        )
+      ),
+    [journey.orderItems]
+  );
+
+  const sommelierTriggerKey =
+    journey.reservation && effectiveSommelierDishIds.length > 0
+      ? `${journey.reservation.restaurantId}:${activeGuest.id}:${activeGuest.name}:${effectiveSommelierDishIds.join(',')}:${activeGuest.restrictions.join(',')}:${tableGuests.length}`
+      : '';
+
+  useEffect(() => {
+    if (!sommelierTriggerKey || !journey.reservation) {
+      lastSommelierKeyRef.current = '';
+      return;
+    }
+
+    if (lastSommelierKeyRef.current === sommelierTriggerKey) {
+      return;
+    }
+
+    lastSommelierKeyRef.current = sommelierTriggerKey;
+    let cancelled = false;
+
+    const runSommelier = async () => {
+      setIsLoadingSommelier(true);
+      try {
+        const { recommendation, source } = await requestSommelierPairing(
+          journey.reservation!.restaurantId,
+          effectiveSommelierDishIds,
+          activeGuest.restrictions,
+          {
+            activeGuestName: activeGuest.name,
+            isHost: activeGuest.isHost,
+            guestCount: Math.max(1, tableGuests.length),
+            tableDishNames,
+          }
+        );
+        if (!cancelled) {
+          setJourney((prev) => ({
+            ...prev,
+            sommelierRecommendation: recommendation,
+            aiSource: source,
+          }));
+        }
+      } finally {
+        if (!cancelled) {
+          setIsLoadingSommelier(false);
+        }
+      }
+    };
+
+    runSommelier();
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    sommelierTriggerKey,
+    journey.reservation,
+    activeGuest.id,
+    activeGuest.name,
+    activeGuest.isHost,
+    activeGuest.restrictions,
+    tableGuests.length,
+    effectiveSommelierDishIds,
+    tableDishNames,
+  ]);
+
+  const handleToggleRestriction = useCallback(
+    (restriction: DietaryRestriction) => {
+      setJourney((prev) => {
+        const exists = prev.restrictions.includes(restriction);
+        return {
+          ...prev,
+          restrictions: exists
+            ? prev.restrictions.filter((r) => r !== restriction)
+            : [...prev.restrictions, restriction],
+        };
+      });
+    },
+    []
+  );
+
+  const handleRunVibeSearch = useCallback(
+    async (queryOverride?: string) => {
+      const effectiveQuery = (queryOverride ?? journey.searchQuery).trim();
+      if (!effectiveQuery) {
+        setSearchError(
+          'Conta o que você procura ou escolhe uma ideia pronta abaixo.'
+        );
+        return;
+      }
+
+      setSearchError(null);
+      setInviteErrorToast(null);
+      setIsSearching(true);
+      // Clear companions from any previous search immediately so old names never leak
+      setJourney((prev) => ({
+        ...prev,
+        extractedCompanions: [],
+      }));
+      try {
+        const {
+          results,
+          detectedLocation,
+          extractedGuests,
+          extractedCompanions,
+          detectedMealIntent,
+          source,
+        } = await requestVibeSearch(effectiveQuery, journey.restrictions);
+        setJourney((prev) => ({
+          ...prev,
+          searchQuery: effectiveQuery,
+          vibeResults: results,
+          detectedLocation,
+          extractedGuests,
+          extractedCompanions,
+          detectedMealIntent,
+          aiSource: source,
+        }));
+      } finally {
+        setIsSearching(false);
+      }
+    },
+    [journey.searchQuery, journey.restrictions]
+  );
+
+  const handleConfirmReservation = useCallback(
+    (restaurant: Restaurant, draft: ReservationDraftResult) => {
+      const generatedGuests = buildInitialTableGuests(
+        draft.guests,
+        journey.restrictions,
+        journey.extractedCompanions
+      );
+      const newReservation = {
+        code: generateReservationCode(),
+        restaurantId: restaurant.id,
+        restaurantName: restaurant.name,
+        neighborhood: restaurant.neighborhood,
+        cuisine: restaurant.cuisine,
+        dateIso: draft.dateIso,
+        dateLabel: draft.dateLabel,
+        timeSlot: draft.timeSlot,
+        mealPeriod: draft.mealPeriod,
+        guests: draft.guests,
+        seatingArea: draft.seatingArea,
+        specialNote: draft.specialNote,
+        bookingBenefit: draft.bookingBenefit,
+        restrictions: [...journey.restrictions],
+        tableGuests: generatedGuests,
+        createdAt: new Date().toISOString(),
+      };
+      lastSommelierKeyRef.current = '';
+      shouldBroadcastSyncRef.current = true;
+      setSommelierSheetOpen(false);
+      setJoinedGuestNotice(null);
+      setJourney((prev) => ({
+        ...prev,
+        reservation: newReservation,
+        activeGuestId: 'host',
+        payFullTable: false,
+        orderItems: [],
+        sommelierRecommendation: null,
+        lastCampaign: null,
+      }));
+      void runCloudWrite(() =>
+        syncCreateOrUpdateTable(
+          newReservation.code,
+          buildCloudTablePayload(newReservation, [])
+        )
+      );
+    },
+    [journey.restrictions, journey.extractedCompanions, runCloudWrite]
+  );
+
+  const handleAddTableGuest = useCallback(() => {
+    const currentRes = journeyRef.current.reservation;
+    if (!currentRes) return;
+    const updatedGuests = addTableGuest(currentRes.tableGuests);
+    if (updatedGuests.length === currentRes.tableGuests.length) {
+      return;
+    }
+    const addedGuest = updatedGuests[updatedGuests.length - 1];
+
+    shouldBroadcastSyncRef.current = true;
+    setJourney((prev) => {
+      if (!prev.reservation) return prev;
+      return {
+        ...prev,
+        reservation: {
+          ...prev.reservation,
+          guests: updatedGuests.length,
+          tableGuests: updatedGuests,
+        },
+      };
+    });
+
+    if (addedGuest) {
+      void runCloudWrite(() =>
+        syncUpsertGuest(currentRes.code, addedGuest, updatedGuests.length - 1)
+      );
+    }
+  }, [runCloudWrite]);
+
+  const handleRemoveTableGuest = useCallback((): boolean => {
+    const current = journeyRef.current;
+    if (!current.reservation) return false;
+    const { guests: updatedGuests, removed } = removeLastIdleGuest(
+      current.reservation.tableGuests,
+      current.orderItems
+    );
+    if (!removed) return false;
+
+    const code = current.reservation.code;
+    shouldBroadcastSyncRef.current = true;
+    setJourney((prev) => {
+      if (!prev.reservation) return prev;
+      const stillActive = updatedGuests.some((g) => g.id === prev.activeGuestId);
+      return {
+        ...prev,
+        activeGuestId: stillActive ? prev.activeGuestId : 'host',
+        reservation: {
+          ...prev.reservation,
+          guests: updatedGuests.length,
+          tableGuests: updatedGuests,
+        },
+      };
+    });
+
+    void runCloudWrite(() => syncRemoveGuest(code, removed.id));
+    return true;
+  }, [runCloudWrite]);
+
+  const handleUpdateGuestName = useCallback(
+    (guestId: string, name: string) => {
+      shouldBroadcastSyncRef.current = true;
+      lastLocalMutationSeqRef.current += 1;
+      setJourney((prev) => {
+        if (!prev.reservation) return prev;
+        const updatedGuests = prev.reservation.tableGuests.map((g) =>
+          g.id === guestId ? { ...g, name } : g
+        );
+        const updatedOrders = prev.orderItems.map((o) =>
+          o.orderedByGuestId === guestId
+            ? { ...o, orderedByName: name.trim() || o.orderedByName }
+            : o
+        );
+        return {
+          ...prev,
+          reservation: {
+            ...prev.reservation,
+            tableGuests: updatedGuests,
+          },
+          orderItems: updatedOrders,
+        };
+      });
+
+      const existingTimer = nameSyncTimersRef.current.get(guestId);
+      if (existingTimer) clearTimeout(existingTimer);
+      const timer = setTimeout(() => {
+        nameSyncTimersRef.current.delete(guestId);
+        const current = journeyRef.current;
+        if (!current.reservation) return;
+        const idx = current.reservation.tableGuests.findIndex(
+          (g) => g.id === guestId
+        );
+        if (idx < 0) return;
+        const targetGuest = current.reservation.tableGuests[idx];
+        const ownedItems = current.orderItems.filter(
+          (o) => o.orderedByGuestId === guestId
+        );
+        const code = current.reservation.code;
+        void runCloudWrite(async () => {
+          const okGuest = await syncUpsertGuest(code, targetGuest, idx);
+          if (ownedItems.length > 0) {
+            await Promise.all(
+              ownedItems.map((it) => syncUpsertItem(code, it))
+            );
+          }
+          return okGuest;
+        });
+      }, 280);
+      nameSyncTimersRef.current.set(guestId, timer);
+    },
+    [runCloudWrite]
+  );
+
+  const handleToggleGuestRestriction = useCallback(
+    (guestId: string, restriction: DietaryRestriction) => {
+      const currentRes = journeyRef.current.reservation;
+      if (!currentRes) return;
+      const guestIdx = currentRes.tableGuests.findIndex((g) => g.id === guestId);
+      if (guestIdx < 0) return;
+
+      const target = currentRes.tableGuests[guestIdx];
+      const exists = target.restrictions.includes(restriction);
+      const updatedTarget: TableGuest = {
+        ...target,
+        restrictions: exists
+          ? target.restrictions.filter((r) => r !== restriction)
+          : [...target.restrictions, restriction],
+      };
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => {
+        if (!prev.reservation) return prev;
+        const updatedGuests = prev.reservation.tableGuests.map((g) =>
+          g.id === guestId ? updatedTarget : g
+        );
+        const host = updatedGuests.find((g) => g.isHost);
+        return {
+          ...prev,
+          reservation: {
+            ...prev.reservation,
+            tableGuests: updatedGuests,
+            restrictions: host
+              ? [...host.restrictions]
+              : prev.reservation.restrictions,
+          },
+        };
+      });
+
+      void runCloudWrite(() =>
+        syncUpsertGuest(currentRes.code, updatedTarget, guestIdx)
+      );
+    },
+    [runCloudWrite]
+  );
+
+  // Real in-app simulation of opening the generated ?code=...&mesa=... link as an invited friend (no window.open!)
+  const handleOpenAsGuestPreview = useCallback(() => {
+    if (!journey.reservation) return;
+    const encoded = encodeTableInvite(
+      buildTableInvitePayloadFromState(journey.reservation, journey.orderItems)
+    );
+    const decoded = decodeTableInvite(encoded);
+    const hydrated = decoded ? hydrateInvitePayload(decoded) : null;
+    if (!hydrated) return;
+
+    lastSommelierKeyRef.current = '';
+    setSommelierSheetOpen(false);
+    setJourney((prev) => ({
+      ...prev,
+      reservation: hydrated.reservation,
+      orderItems: hydrated.orderItems,
+      activeAct: 2,
+      sommelierRecommendation: null,
+    }));
+    setWelcomeModalOpen(true);
+  }, [journey.reservation, journey.orderItems]);
+
+  const handleSelectExistingGuestFromWelcome = useCallback(
+    (guestId: string) => {
+      const picked = journey.reservation?.tableGuests.find(
+        (g) => g.id === guestId
+      );
+      setJourney((prev) => ({
+        ...prev,
+        activeGuestId: guestId,
+      }));
+      setWelcomeModalOpen(false);
+      if (picked) {
+        setJoinedGuestNotice(picked.name);
+      }
+      clearMesaQueryParam();
+    },
+    [journey.reservation]
+  );
+
+  const handleJoinAsNewGuestFromWelcome = useCallback(
+    (name: string, restrictions: DietaryRestriction[]) => {
+      const cleanName = name.trim();
+      const currentRes = journeyRef.current.reservation;
+      if (!cleanName || !currentRes) return;
+
+      const newGuestId = `guest-join-${Date.now().toString(36)}`;
+      const newGuest: TableGuest = {
+        id: newGuestId,
+        name: cleanName,
+        isHost: false,
+        restrictions,
+      };
+      const nextIndex = currentRes.tableGuests.length;
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => {
+        if (!prev.reservation) return prev;
+        const updatedGuests = [...prev.reservation.tableGuests, newGuest];
+        return {
+          ...prev,
+          activeGuestId: newGuestId,
+          reservation: {
+            ...prev.reservation,
+            guests: updatedGuests.length,
+            tableGuests: updatedGuests,
+          },
+        };
+      });
+      setWelcomeModalOpen(false);
+      setJoinedGuestNotice(cleanName);
+      clearMesaQueryParam();
+
+      void runCloudWrite(() =>
+        syncUpsertGuest(currentRes.code, newGuest, nextIndex)
+      );
+    },
+    [runCloudWrite]
+  );
+
+  const handleSelectActiveGuest = useCallback((guestId: string) => {
+    setJoinedGuestNotice(null);
+    setJourney((prev) => ({
+      ...prev,
+      activeGuestId: guestId,
+    }));
+  }, []);
+
+  const handleAddOrderItem = useCallback(
+    (item: MenuItem, viaUpsellIA: boolean, sharedWithTable = false) => {
+      const current = journeyRef.current;
+      const guests = current.reservation?.tableGuests ?? [];
+      const currentGuest =
+        guests.find((g) => g.id === current.activeGuestId) ??
+        guests[0] ?? {
+          id: 'host',
+          name: 'Você',
+          isHost: true,
+          restrictions: [],
+        };
+
+      // Auto-open Sommelier Bottom Sheet when adding a main dish unless active guest ALREADY has both drink & dessert
+      if (
+        !viaUpsellIA &&
+        (item.category === 'Destaque' || item.category === 'Prato')
+      ) {
+        const hasDrink = current.orderItems.some(
+          (o) =>
+            o.category === 'Bebida' &&
+            (o.orderedByGuestId === currentGuest.id || o.sharedWithTable)
+        );
+        const hasDessert = current.orderItems.some(
+          (o) =>
+            o.category === 'Sobremesa' &&
+            (o.orderedByGuestId === currentGuest.id || o.sharedWithTable)
+        );
+        if (!(hasDrink && hasDessert)) {
+          setSommelierTriggerDishName(item.name);
+          setSommelierSheetOpen(true);
+        }
+      }
+
+      const isShared = Boolean(sharedWithTable && guests.length >= 2);
+      const existingIndex = current.orderItems.findIndex(
+        (o) =>
+          o.menuItemId === item.id &&
+          o.viaUpsellIA === viaUpsellIA &&
+          Boolean(o.sharedWithTable) === isShared &&
+          o.orderedByGuestId === currentGuest.id
+      );
+
+      let resultingItem: OrderItem;
+      const nextOrderItems = [...current.orderItems];
+      if (existingIndex >= 0) {
+        resultingItem = {
+          ...nextOrderItems[existingIndex],
+          quantity: nextOrderItems[existingIndex].quantity + 1,
+        };
+        nextOrderItems[existingIndex] = resultingItem;
+      } else {
+        resultingItem = {
+          menuItemId: item.id,
+          name: item.name,
+          category: item.category,
+          price: item.price,
+          quantity: 1,
+          viaUpsellIA,
+          orderedByGuestId: currentGuest.id,
+          orderedByName: currentGuest.name.trim() || 'Você',
+          sharedWithTable: isShared,
+        };
+        nextOrderItems.push(resultingItem);
+      }
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => ({
+        ...prev,
+        orderItems: nextOrderItems,
+      }));
+
+      if (current.reservation) {
+        const code = current.reservation.code;
+        void runCloudWrite(() => syncUpsertItem(code, resultingItem));
+      }
+    },
+    [runCloudWrite]
+  );
+
+  const handleDecrementOrderItem = useCallback(
+    (menuItemId: number) => {
+      const current = journeyRef.current;
+      let idx = current.orderItems.findIndex(
+        (o) =>
+          o.menuItemId === menuItemId &&
+          !o.sharedWithTable &&
+          o.orderedByGuestId === current.activeGuestId
+      );
+      if (idx < 0) {
+        idx = current.orderItems.findIndex((o) => o.menuItemId === menuItemId);
+      }
+      if (idx < 0) return;
+
+      const targetItem = current.orderItems[idx];
+      const targetKey = getCloudOrderItemKey(targetItem);
+      const updated = [...current.orderItems];
+      let removedCompletely = false;
+      let decrementedItem: OrderItem | null = null;
+
+      if (updated[idx].quantity <= 1) {
+        updated.splice(idx, 1);
+        removedCompletely = true;
+      } else {
+        decrementedItem = {
+          ...updated[idx],
+          quantity: updated[idx].quantity - 1,
+        };
+        updated[idx] = decrementedItem;
+      }
+
+      const stillHasMainDish = updated.some(
+        (o) => o.category === 'Destaque' || o.category === 'Prato'
+      );
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => ({
+        ...prev,
+        orderItems: updated,
+        sommelierRecommendation: stillHasMainDish
+          ? prev.sommelierRecommendation
+          : null,
+      }));
+
+      if (current.reservation) {
+        const code = current.reservation.code;
+        if (removedCompletely) {
+          void runCloudWrite(() => syncRemoveItem(code, targetKey));
+        } else if (decrementedItem) {
+          const itemToSync = decrementedItem;
+          void runCloudWrite(() => syncUpsertItem(code, itemToSync));
+        }
+      }
+    },
+    [runCloudWrite]
+  );
+
+  const handleToggleShareOrderItem = useCallback(
+    (itemIndex: number) => {
+      const current = journeyRef.current;
+      if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
+
+      const originalItem = current.orderItems[itemIndex];
+      const oldKey = getCloudOrderItemKey(originalItem);
+      const toggledItem: OrderItem = {
+        ...originalItem,
+        sharedWithTable: !originalItem.sharedWithTable,
+      };
+      const newKey = getCloudOrderItemKey(toggledItem);
+
+      const updated = [...current.orderItems];
+      // Check if an item with the exact newKey already exists so we merge cleanly
+      const mergeIdx = updated.findIndex(
+        (o, idx) => idx !== itemIndex && getCloudOrderItemKey(o) === newKey
+      );
+      let finalItemToUpsert = toggledItem;
+      if (mergeIdx >= 0) {
+        finalItemToUpsert = {
+          ...updated[mergeIdx],
+          quantity: updated[mergeIdx].quantity + toggledItem.quantity,
+        };
+        updated[mergeIdx] = finalItemToUpsert;
+        updated.splice(itemIndex, 1);
+      } else {
+        updated[itemIndex] = toggledItem;
+      }
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => ({
+        ...prev,
+        orderItems: updated,
+      }));
+
+      if (current.reservation) {
+        const code = current.reservation.code;
+        void runCloudWrite(async () => {
+          const removedOk = await syncRemoveItem(code, oldKey);
+          const upsertedOk = await syncUpsertItem(code, finalItemToUpsert);
+          return removedOk && upsertedOk;
+        });
+      }
+    },
+    [runCloudWrite]
+  );
+
+  const handleGenerateBenefit = useCallback(async () => {
+    const current = journeyRef.current;
+    if (!current.reservation) return;
+
+    setIsGeneratingCampaign(true);
+    try {
+      // Pull one final live snapshot right before closing so no just-added friend order is missed
+      let finalGuests =
+        current.reservation.tableGuests?.length > 0
+          ? current.reservation.tableGuests
+          : buildInitialTableGuests(
+              current.reservation.guests,
+              current.reservation.restrictions
+            );
+      let finalOrderItems = current.orderItems;
+
+      if (pendingCloudWritesRef.current === 0) {
+        const latestCloud = await fetchLiveTable(current.reservation.code);
+        setCloudSyncStatus(latestCloud.ok ? 'cloud' : 'local');
+        if (latestCloud.ok && latestCloud.table) {
+          if (latestCloud.table.guests.length > 0) {
+            finalGuests = latestCloud.table.guests;
+          }
+          if (latestCloud.table.tableItems.length > 0) {
+            finalOrderItems = latestCloud.table.tableItems;
+          }
+        }
+      }
+
+      const isCollaborative = finalGuests.length >= 2;
+      const evaluator =
+        finalGuests.find((g) => g.id === current.activeGuestId) ?? finalGuests[0];
+      const split = calculateTableSplit(finalOrderItems, finalGuests);
+      const evaluatorRow =
+        split.byGuest.find((r) => r.guestId === evaluator.id) ??
+        split.byGuest[0];
+
+      const effectiveSpent =
+        !isCollaborative || current.payFullTable
+          ? split.tableTotal
+          : evaluatorRow?.totalShare ?? 0;
+
+      const evaluatorItems = finalOrderItems.filter(
+        (i) => i.orderedByGuestId === evaluator.id || i.sharedWithTable
+      );
+      const itemsForMessage =
+        !isCollaborative || current.payFullTable
+          ? finalOrderItems
+          : evaluatorItems.length > 0
+            ? evaluatorItems
+            : finalOrderItems;
+
+      const { campaign, source } = await requestCrmCampaign(
+        current.reservation.restaurantId,
+        itemsForMessage,
+        evaluator.restrictions,
+        current.rating,
+        current.feedbackTags,
+        {
+          spentOverride: effectiveSpent,
+          evaluatorName: evaluator.name,
+          isHost: evaluator.isHost,
+        }
+      );
+
+      const metrics = calculateOrderMetrics(finalOrderItems);
+      const now = new Date();
+      const formattedDate = now.toLocaleDateString('pt-BR', {
+        day: '2-digit',
+        month: '2-digit',
+        hour: '2-digit',
+        minute: '2-digit',
+      });
+
+      const newBenefit: SavedBenefit = {
+        id: `ben-${Date.now()}`,
+        restaurantId: current.reservation.restaurantId,
+        restaurantName: current.reservation.restaurantName,
+        codigoCupom: campaign.codigoCupom,
+        beneficioResumo: campaign.beneficioResumo,
+        discountPercent: campaign.discountPercent,
+        maxCap: campaign.maxCap,
+        validadeDias: campaign.validadeDias,
+        tipo: campaign.tipo,
+        janelaEnvio: campaign.janelaEnvio,
+        mensagem: campaign.mensagem,
+        economics: campaign.economics,
+        createdAt: now.toISOString(),
+      };
+
+      const newVisit: VisitHistoryRecord = {
+        id: `vis-${Date.now()}`,
+        restaurantId: current.reservation.restaurantId,
+        restaurantName: current.reservation.restaurantName,
+        neighborhood: current.reservation.neighborhood,
+        reservationCode: current.reservation.code,
+        date: formattedDate,
+        rating: current.rating,
+        feedbackTags: [...current.feedbackTags],
+        baseTicket: metrics.baseTicket,
+        aiUpsellAmount: metrics.aiUpsellAmount,
+        finalTicket: effectiveSpent,
+        aiUpsellPercent: metrics.aiUpsellPercent,
+        itemsCount: metrics.totalItems,
+        couponCode: campaign.codigoCupom,
+        discountPercent: campaign.discountPercent,
+        maxCap: campaign.maxCap,
+      };
+
+      setJourney((prev) => ({
+        ...prev,
+        reservation: prev.reservation
+          ? {
+              ...prev.reservation,
+              guests: finalGuests.length,
+              tableGuests: finalGuests,
+            }
+          : prev.reservation,
+        orderItems: finalOrderItems,
+        lastCampaign: campaign,
+        aiSource: source,
+        savedBenefits: [newBenefit, ...prev.savedBenefits],
+        visitHistory: [newVisit, ...prev.visitHistory],
+      }));
+    } finally {
+      setIsGeneratingCampaign(false);
+    }
+  }, []);
+
+  const handleResetJourney = useCallback(() => {
+    lastSommelierKeyRef.current = '';
+    setSearchError(null);
+    setInviteErrorToast(null);
+    setSommelierSheetOpen(false);
+    setWelcomeModalOpen(false);
+    setJoinedGuestNotice(null);
+    clearMesaQueryParam();
+    setJourney((prev) => resetCurrentJourneyOnly(prev));
+  }, []);
+
+  const handleClearAll = useCallback(() => {
+    lastSommelierKeyRef.current = '';
+    setSearchError(null);
+    setInviteErrorToast(null);
+    setSommelierSheetOpen(false);
+    setWelcomeModalOpen(false);
+    setJoinedGuestNotice(null);
+    clearMesaQueryParam();
+    setJourney(clearAllPersistedData());
+  }, []);
+
+  const canAccessAct2 = Boolean(journey.reservation);
+  const canAccessAct3 =
+    Boolean(journey.reservation) && journey.orderItems.length > 0;
+
+  const handleSelectAct = useCallback(
+    (act: JourneyAct) => {
+      if (act === 2 && !canAccessAct2) return;
+      if (act === 3 && !canAccessAct3) return;
+      setSommelierSheetOpen(false);
+      setJourney((prev) => ({
+        ...prev,
+        activeAct: act,
+        activeGuestId: prev.activeGuestId || 'host',
+      }));
+    },
+    [canAccessAct2, canAccessAct3]
+  );
+
+  return (
+    <div
+      data-theme={circadianMode}
+      className="min-h-screen bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#1A1A1A] dark:text-[#F4F4F5] transition-colors duration-500"
+    >
+      <div className="max-w-6xl mx-auto lg:px-8 lg:py-8">
+        <div className="flex flex-col lg:flex-row items-start justify-center gap-8">
+          {/* Primary Column: Mobile App Experience */}
+          <main className="w-full lg:max-w-md shrink-0 lg:rounded-3xl lg:border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] lg:bg-white lg:dark:bg-[#18181B] lg:shadow-xl lg:shadow-black/5 dark:lg:shadow-black/40 overflow-clip min-h-screen lg:min-h-[760px] flex flex-col transition-colors duration-500">
+            <AppHeader
+              mode={circadianMode}
+              onToggleMode={() =>
+                setCircadianMode((prev) => (prev === 'day' ? 'night' : 'day'))
+              }
+              activeAct={journey.activeAct}
+              canAccessAct2={canAccessAct2}
+              canAccessAct3={canAccessAct3}
+              onSelectAct={handleSelectAct}
+              onResetJourney={handleResetJourney}
+              onClearAll={handleClearAll}
+            />
+
+            {/* Friendly Error Toast for Corrupted/Expired ?mesa= Deep Links */}
+            {inviteErrorToast && (
+              <div
+                role="alert"
+                data-testid="invite-error-toast"
+                className="mx-4 mt-3 p-3 rounded-xl bg-amber-50 dark:bg-amber-950/50 border border-amber-200 dark:border-amber-900/60 flex items-start justify-between gap-2 text-xs text-amber-900 dark:text-amber-200"
+              >
+                <span className="flex items-start gap-2 leading-relaxed">
+                  <AlertCircle
+                    className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400"
+                    aria-hidden="true"
+                  />
+                  <span>{inviteErrorToast}</span>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setInviteErrorToast(null)}
+                  aria-label="Fechar aviso de convite inválido"
+                  className="p-0.5 rounded hover:bg-amber-200/50 dark:hover:bg-amber-900/50 cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Mobile-only top drawer trigger for Dados & Benefícios */}
+            <div className="lg:hidden px-4 pt-3">
+              <button
+                type="button"
+                onClick={() => setMobileDrawerOpen(true)}
+                className="w-full h-11 px-3.5 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] flex items-center justify-between gap-2 text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] hover:border-[#EA1D2C]/50 transition-colors cursor-pointer"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <BarChart3
+                    className="w-4 h-4 text-[#EA1D2C] shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="truncate">Dados &amp; Benefícios</span>
+                  {journey.savedBenefits.length > 0 && (
+                    <span className="text-[#EA1D2C] tabular-nums">
+                      ({journey.savedBenefits.length})
+                    </span>
+                  )}
+                </span>
+                <ChevronRight
+                  className="w-4 h-4 text-[#6B7280] shrink-0"
+                  aria-hidden="true"
+                />
+              </button>
+            </div>
+
+            <div className="flex-1 flex flex-col">
+              {journey.activeAct === 1 && (
+                <Act1Discovery
+                  mode={circadianMode}
+                  searchQuery={journey.searchQuery}
+                  onSearchQueryChange={(q) =>
+                    setJourney((prev) => ({ ...prev, searchQuery: q }))
+                  }
+                  restrictions={journey.restrictions}
+                  onToggleRestriction={handleToggleRestriction}
+                  vibeResults={journey.vibeResults}
+                  detectedLocation={journey.detectedLocation}
+                  extractedGuests={journey.extractedGuests}
+                  extractedCompanions={journey.extractedCompanions}
+                  detectedMealIntent={journey.detectedMealIntent}
+                  isSearching={isSearching}
+                  searchError={searchError}
+                  onRunVibeSearch={handleRunVibeSearch}
+                  reservation={journey.reservation}
+                  orderItems={journey.orderItems}
+                  onConfirmReservation={handleConfirmReservation}
+                  onAddGuest={handleAddTableGuest}
+                  onRemoveGuest={handleRemoveTableGuest}
+                  onUpdateGuestName={handleUpdateGuestName}
+                  onToggleGuestRestriction={handleToggleGuestRestriction}
+                  onOpenAsGuest={handleOpenAsGuestPreview}
+                  onEditReservation={() => {
+                    setSommelierSheetOpen(false);
+                    setJoinedGuestNotice(null);
+                    setJourney((prev) => ({
+                      ...prev,
+                      reservation: null,
+                      activeGuestId: 'host',
+                      payFullTable: false,
+                      orderItems: [],
+                      sommelierRecommendation: null,
+                      lastCampaign: null,
+                    }));
+                  }}
+                  onSimulateArrival={() =>
+                    setJourney((prev) => ({
+                      ...prev,
+                      activeAct: 2,
+                      activeGuestId: 'host',
+                    }))
+                  }
+                />
+              )}
+
+              {journey.activeAct === 2 && journey.reservation && (
+                <Act2InHall
+                  reservation={journey.reservation}
+                  activeGuestId={journey.activeGuestId}
+                  onSelectActiveGuest={handleSelectActiveGuest}
+                  orderItems={journey.orderItems}
+                  onAddItem={handleAddOrderItem}
+                  onDecrementItem={handleDecrementOrderItem}
+                  onToggleShareItem={handleToggleShareOrderItem}
+                  onAddGuest={handleAddTableGuest}
+                  onRemoveGuest={handleRemoveTableGuest}
+                  onUpdateGuestName={handleUpdateGuestName}
+                  onToggleGuestRestriction={handleToggleGuestRestriction}
+                  onOpenAsGuest={handleOpenAsGuestPreview}
+                  sommelierRecommendation={journey.sommelierRecommendation}
+                  isLoadingSommelier={isLoadingSommelier}
+                  sommelierSheetOpen={sommelierSheetOpen}
+                  sommelierTriggerDishName={sommelierTriggerDishName}
+                  onOpenSommelierSheet={() => setSommelierSheetOpen(true)}
+                  onCloseSommelierSheet={() => setSommelierSheetOpen(false)}
+                  joinedGuestNotice={joinedGuestNotice}
+                  onDismissJoinedGuestNotice={() => setJoinedGuestNotice(null)}
+                  cloudSyncStatus={cloudSyncStatus}
+                  onProceedToCheckout={() => {
+                    setSommelierSheetOpen(false);
+                    setJourney((prev) => ({
+                      ...prev,
+                      activeAct: 3,
+                      activeGuestId: prev.activeGuestId || 'host',
+                    }));
+                  }}
+                />
+              )}
+
+              {journey.activeAct === 3 && journey.reservation && (
+                <Act3PostVisit
+                  reservation={journey.reservation}
+                  activeGuestId={journey.activeGuestId}
+                  onSelectActiveGuest={handleSelectActiveGuest}
+                  payFullTable={journey.payFullTable}
+                  onTogglePayFullTable={(payFullTable) =>
+                    setJourney((prev) => ({ ...prev, payFullTable }))
+                  }
+                  cloudSyncStatus={cloudSyncStatus}
+                  orderItems={journey.orderItems}
+                  rating={journey.rating}
+                  onChangeRating={(stars) =>
+                    setJourney((prev) => ({ ...prev, rating: stars }))
+                  }
+                  feedbackTags={journey.feedbackTags}
+                  onToggleFeedbackTag={(tag) =>
+                    setJourney((prev) => ({
+                      ...prev,
+                      feedbackTags: prev.feedbackTags.includes(tag)
+                        ? prev.feedbackTags.filter((t) => t !== tag)
+                        : [...prev.feedbackTags, tag],
+                    }))
+                  }
+                  phoneSimulated={journey.phoneSimulated}
+                  optInAccepted={journey.optInAccepted}
+                  onToggleOptIn={(optInAccepted) =>
+                    setJourney((prev) => ({ ...prev, optInAccepted }))
+                  }
+                  isGeneratingCampaign={isGeneratingCampaign}
+                  campaign={journey.lastCampaign}
+                  onGenerateBenefit={handleGenerateBenefit}
+                  onStartNewExperience={handleResetJourney}
+                />
+              )}
+            </div>
+          </main>
+
+          {/* Desktop Side Column: Live Data & Metrics Panel */}
+          <div className="hidden lg:block flex-1 max-w-xl sticky top-8">
+            <LiveDataPanel
+              aiSource={journey.aiSource}
+              cloudSyncStatus={cloudSyncStatus}
+              activeAct={journey.activeAct}
+              payFullTable={journey.payFullTable}
+              reservation={journey.reservation}
+              orderItems={journey.orderItems}
+              lastCampaign={journey.lastCampaign}
+              savedBenefits={journey.savedBenefits}
+              visitHistory={journey.visitHistory}
+            />
+          </div>
+        </div>
+      </div>
+
+      {/* Guest Deep-Link Welcome Modal ("Você entrou na mesa!") */}
+      {welcomeModalOpen && journey.reservation && (
+        <GuestWelcomeModal
+          reservation={journey.reservation}
+          orderItems={journey.orderItems}
+          onSelectExistingGuest={handleSelectExistingGuestFromWelcome}
+          onJoinAsNewGuest={handleJoinAsNewGuestFromWelcome}
+        />
+      )}
+
+      {/* Mobile Slide-Over Drawer for Live Data & Benefits */}
+      {mobileDrawerOpen && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-label="Dados e Benefícios"
+          className="fixed inset-0 z-50 lg:hidden flex justify-end bg-black/60 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm h-full bg-[#FAF9F6] dark:bg-[#0D0D0F] p-4 overflow-y-auto shadow-2xl">
+            <LiveDataPanel
+              aiSource={journey.aiSource}
+              cloudSyncStatus={cloudSyncStatus}
+              activeAct={journey.activeAct}
+              payFullTable={journey.payFullTable}
+              reservation={journey.reservation}
+              orderItems={journey.orderItems}
+              lastCampaign={journey.lastCampaign}
+              savedBenefits={journey.savedBenefits}
+              visitHistory={journey.visitHistory}
+              onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
+            />
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

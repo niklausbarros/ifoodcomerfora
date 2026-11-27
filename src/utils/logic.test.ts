@@ -1,0 +1,1132 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  CONCEPTS,
+  getAllMenuItems,
+  getMenuByRestaurantId,
+  getRestaurantById,
+  PERSONA_SHORTCUTS,
+  REGIONS,
+  RESTAURANTS,
+} from '../data/mockData.ts';
+import {
+  detectLocationInQuery,
+  extractGuestCountFromQuery,
+  formatDistanceBadge,
+  getGeoAnchorForCatalogRegion,
+  haversineDistanceKm,
+  SP_GEO_LOCATIONS,
+} from '../data/spGeo.ts';
+import {
+  getItemRestrictionViolations,
+  isItemCompatibleWithRestrictions,
+} from './dietary.ts';
+import {
+  addTableGuest,
+  buildInitialTableGuests,
+  buildTableInviteUrl,
+  calculateCouponRule,
+  calculateOrderMetrics,
+  calculateReturnEconomics,
+  calculateTableSplit,
+  formatBRL,
+  generateReservationCode,
+  getCircadianModeFromHour,
+  getGuestInitials,
+  MAX_GUESTS_PER_TABLE,
+  removeLastIdleGuest,
+} from './metrics.ts';
+import {
+  buildTableInviteLink,
+  decodeTableInvite,
+  encodeTableInvite,
+  getBookingBenefitForRestaurant,
+  getUpcomingReservationDays,
+  hydrateInvitePayload,
+} from './tableInvite.ts';
+import {
+  detectMealIntent,
+  getDefaultTimeForPeriod,
+  MEAL_PERIOD_SLOTS,
+  resolveEffectiveMealPeriod,
+} from './mealIntent.ts';
+import {
+  fallbackCrmCampaign,
+  fallbackSommelier,
+  fallbackVibeSearch,
+  preFilterRestaurants,
+  preFilterRestaurantsWithGeo,
+  validateAndHydrateVibeSearch,
+  validateCrmCampaign,
+  validateSommelierRecommendation,
+} from './aiFallback.ts';
+import {
+  extractBudgetIntent,
+  extractCompanionsFallback,
+  resolveEffectiveGuestCount,
+  sanitizeExtractedCompanions,
+} from './companionExtractor.ts';
+import {
+  buildCloudTablePayload,
+  computeTableSyncSignature,
+  FIREBASE_DB_URL,
+  getCloudOrderItemKey,
+  parseCloudTablePayload,
+  sanitizeRtdbKey,
+} from '../services/tableSync.ts';
+
+test('geographic dictionary integrity: >= 42 SP/Grande SP poles with valid coordinates', () => {
+  assert.ok(
+    SP_GEO_LOCATIONS.length >= 42,
+    `Expected >= 42 SP geo entries, got ${SP_GEO_LOCATIONS.length}`
+  );
+  const keys = new Set(SP_GEO_LOCATIONS.map((l) => l.key));
+  assert.equal(keys.size, SP_GEO_LOCATIONS.length, 'Geo keys must be unique');
+
+  for (const loc of SP_GEO_LOCATIONS) {
+    assert.ok(loc.lat < -23.3 && loc.lat > -23.9, `Unexpected lat for ${loc.name}: ${loc.lat}`);
+    assert.ok(loc.lng < -46.3 && loc.lng > -47.0, `Unexpected lng for ${loc.name}: ${loc.lng}`);
+  }
+});
+
+test('catalog integrity: 160 unique restaurants across 16 regions (incl. Vila Olímpia) x 10 distinct concepts with real coords & 10 unique concept images', () => {
+  assert.equal(REGIONS.length, 16);
+  assert.equal(CONCEPTS.length, 10);
+  assert.equal(RESTAURANTS.length, 160);
+  assert.ok(REGIONS.includes('Vila Olímpia'));
+
+  const uniqueIds = new Set(RESTAURANTS.map((r) => r.id));
+  const uniqueNames = new Set(RESTAURANTS.map((r) => r.name));
+  assert.equal(uniqueIds.size, 160, 'All 160 restaurant IDs must be unique');
+  assert.equal(uniqueNames.size, 160, 'All 160 restaurant names must be unique');
+
+  // Verify 10 distinct concept images (zero image sharing between culinary concepts)
+  const imageByConcept = new Map<string, string>();
+  for (const r of RESTAURANTS) {
+    if (!imageByConcept.has(r.concept)) {
+      imageByConcept.set(r.concept, r.imageUrl);
+    }
+    const anchor = getGeoAnchorForCatalogRegion(r.neighborhood);
+    const offsetKm = haversineDistanceKm(anchor.lat, anchor.lng, r.lat, r.lng);
+    assert.ok(
+      offsetKm <= 0.42,
+      `Restaurant ${r.name} micro-offset ${offsetKm} km exceeds ~400m from ${r.neighborhood}`
+    );
+  }
+  const uniqueConceptImages = new Set(imageByConcept.values());
+  assert.equal(
+    uniqueConceptImages.size,
+    10,
+    `Expected 10 distinct images across 10 concepts, got ${uniqueConceptImages.size}`
+  );
+
+  // Verify every region has all 10 distinct culinary concepts
+  for (const region of REGIONS) {
+    const regionRestaurants = RESTAURANTS.filter((r) => r.neighborhood === region);
+    assert.equal(regionRestaurants.length, 10, `Region ${region} must have 10 restaurants`);
+    const conceptsInRegion = new Set(regionRestaurants.map((r) => r.concept));
+    assert.equal(conceptsInRegion.size, 10, `Region ${region} must cover all 10 culinary concepts`);
+  }
+});
+
+test('geo detection anti-bug: Vila Olímpia NEVER matches Vila Yara, generic solo words return null, aliases & macro-zones work', () => {
+  // Exact compound match
+  const vo = detectLocationInQuery('Almoço barato na Vila Olímpia para 4 pessoas');
+  assert.ok(vo);
+  assert.equal(vo.key, 'vila-olimpia');
+  assert.equal(vo.headerLabel, '3 lugares pertinho da Vila Olímpia');
+
+  // Alias longest-match first (Berrini -> Brooklin, Bixiga -> Bela Vista, Oscar Freire -> Jardins)
+  assert.equal(detectLocationInQuery('Jantar na Berrini')?.key, 'brooklin');
+  assert.equal(detectLocationInQuery('Cantina no Bixiga')?.key, 'bela-vista');
+  assert.equal(detectLocationInQuery('Almoço na Oscar Freire')?.key, 'jardins');
+  assert.equal(detectLocationInQuery('Happy hour na Vila Mada')?.key, 'vila-madalena');
+
+  // Anti-bug guard: isolated generic prefixes must NEVER trigger a neighborhood
+  assert.equal(detectLocationInQuery('Quero comer perto da vila'), null);
+  assert.equal(detectLocationInQuery('Almoço no centro hoje'), null);
+  assert.equal(detectLocationInQuery('Lugar com jardim bonito'), null);
+  assert.equal(detectLocationInQuery('Restaurante perto do parque'), null);
+  assert.equal(detectLocationInQuery('Restaurante na rua nova'), null);
+
+  // Macro-region detection
+  const zs = detectLocationInQuery('Jantar romântico na zona sul');
+  assert.ok(zs);
+  assert.equal(zs.kind, 'macro');
+  assert.equal(zs.zona, 'Zona Sul');
+
+  const zo = detectLocationInQuery('Hamburgueria boa na zona oeste');
+  assert.ok(zo);
+  assert.equal(zo.kind, 'macro');
+  assert.equal(zo.zona, 'Zona Oeste');
+
+  // Guest count extraction
+  assert.equal(extractGuestCountFromQuery('Almoço na Vila Olímpia para 4 pessoas'), 4);
+  assert.equal(extractGuestCountFromQuery('Pizzaria pra 6 na Vila Mariana'), 6);
+  assert.equal(extractGuestCountFromQuery('Jantar de casal nos Jardins'), 2);
+  assert.equal(extractGuestCountFromQuery('Almoço rápido na Faria Lima'), null);
+
+  // Distance badge formatting
+  assert.equal(formatDistanceBadge(0.32, vo), 'Na Vila Olímpia');
+  assert.equal(formatDistanceBadge(1.34, vo), '1,3 km da Vila Olímpia');
+});
+
+test('strict Haversine geo pre-filter: Vila Olímpia blocks Osasco/Tatuapé (>6km) and Brooklin/Berrini finds nearby South hubs', () => {
+  // 1. Vila Olímpia query -> ZERO Osasco / Tatuapé / Santana leaks, all <= 6 km
+  const voOut = preFilterRestaurantsWithGeo(
+    'almoço barato na Vila Olímpia para 4 pessoas',
+    [],
+    RESTAURANTS,
+    15
+  );
+  assert.equal(voOut.detectedLocation?.key, 'vila-olimpia');
+  assert.equal(voOut.extractedGuests, 4);
+  assert.equal(voOut.candidates.length, 15);
+  for (const c of voOut.candidates) {
+    assert.ok(typeof c.distanceKm === 'number', `Missing distanceKm on ${c.name}`);
+    assert.ok(
+      c.distanceKm! <= 6.0,
+      `Restaurant ${c.name} (${c.neighborhood}) is ${c.distanceKm} km away (>6 km limit!)`
+    );
+    assert.ok(
+      !c.neighborhood.includes('Osasco') && c.neighborhood !== 'Tatuapé',
+      `Distant neighborhood ${c.neighborhood} must NEVER appear for Vila Olímpia`
+    );
+  }
+
+  // Fallback Top 3 for Vila Olímpia has 3 distinct images, real distanceKm, and proximity copy
+  const voTop3 = fallbackVibeSearch(
+    'almoço barato na Vila Olímpia',
+    [],
+    voOut.candidates,
+    voOut.detectedLocation
+  );
+  assert.equal(voTop3.length, 3);
+  const voImages = new Set(voTop3.map((m) => getRestaurantById(m.restaurantId)!.imageUrl));
+  assert.equal(voImages.size, 3, 'Top 3 cards should show 3 distinct concept images');
+  for (const match of voTop3) {
+    assert.ok(typeof match.distanceKm === 'number' && match.distanceKm <= 6.0);
+  }
+
+  // 2. Berrini (Brooklin — not a direct catalog hub) finds nearby Vila Olímpia / Itaim / Moema within 5 km
+  const berriniOut = preFilterRestaurantsWithGeo('almoço executivo na Berrini', [], RESTAURANTS, 15);
+  assert.equal(berriniOut.detectedLocation?.key, 'brooklin');
+  assert.ok(berriniOut.candidates.length >= 10);
+  for (const c of berriniOut.candidates) {
+    assert.ok(c.distanceKm! <= 6.0, `Berrini candidate ${c.name} too far: ${c.distanceKm} km`);
+  }
+
+  // 3. Macro-region "zona sul" returns exclusively Zona Sul restaurants
+  const zsOut = preFilterRestaurantsWithGeo('jantar especial na zona sul', [], RESTAURANTS, 15);
+  assert.equal(zsOut.detectedLocation?.kind, 'macro');
+  for (const c of zsOut.candidates) {
+    assert.equal(c.zona, 'Zona Sul');
+  }
+});
+
+test('menu scale & variety: >=24 items per restaurant, >=3840 total items, >1000 unique dish names, mandatory drinks & light desserts', () => {
+  const allItems = getAllMenuItems();
+  assert.ok(allItems.length >= 3840, `Expected >= 3840 menu items, got ${allItems.length}`);
+
+  const uniqueDishNames = new Set(
+    allItems
+      .filter((i) => i.category !== 'Bebida')
+      .map((i) => i.name.trim().toLowerCase())
+  );
+  assert.ok(
+    uniqueDishNames.size > 1000,
+    `Expected > 1000 unique dishes across catalog, got ${uniqueDishNames.size}`
+  );
+
+  for (const restaurant of RESTAURANTS) {
+    const menu = getMenuByRestaurantId(restaurant.id);
+    assert.ok(menu.length >= 24, `Restaurant ${restaurant.id} has fewer than 24 items`);
+
+    const highlights = menu.filter((i) => i.category === 'Destaque');
+    const mains = menu.filter((i) => i.category === 'Prato');
+    const desserts = menu.filter((i) => i.category === 'Sobremesa');
+    const drinks = menu.filter((i) => i.category === 'Bebida');
+
+    assert.equal(highlights.length, 4, `${restaurant.id} must have 4 Destaques`);
+    assert.equal(mains.length, 16, `${restaurant.id} must have 16 Pratos Principais`);
+    assert.ok(desserts.length >= 4, `${restaurant.id} must have >= 4 Sobremesas`);
+    assert.ok(drinks.length >= 10, `${restaurant.id} must have >= 10 Bebidas`);
+
+    const hasLightDessert = desserts.some((d) =>
+      d.tags.some((t) => {
+        const lower = t.toLowerCase();
+        return lower.includes('vegano') || lower.includes('sem lactose');
+      })
+    );
+    assert.ok(hasLightDessert, `${restaurant.id} must include >= 1 light/vegan/lactose-free dessert`);
+
+    const drinkNames = drinks.map((d) => d.name.toLowerCase()).join(' | ');
+    assert.ok(drinkNames.includes('sem gás'), `${restaurant.id} missing Água sem gás`);
+    assert.ok(drinkNames.includes('com gás'), `${restaurant.id} missing Água com gás`);
+    assert.ok(drinkNames.includes('cola'), `${restaurant.id} missing Refrigerante Cola`);
+    assert.ok(drinkNames.includes('guaraná'), `${restaurant.id} missing Guaraná`);
+    assert.ok(drinkNames.includes('tônica'), `${restaurant.id} missing Água Tônica`);
+    assert.ok(drinkNames.includes('suco'), `${restaurant.id} missing Suco natural`);
+  }
+});
+
+test('circadian mode logic: 06h-17h is day, 18h-05h is night', () => {
+  assert.equal(getCircadianModeFromHour(6), 'day');
+  assert.equal(getCircadianModeFromHour(14), 'day');
+  assert.equal(getCircadianModeFromHour(17), 'day');
+  assert.equal(getCircadianModeFromHour(18), 'night');
+  assert.equal(getCircadianModeFromHour(20), 'night');
+  assert.equal(getCircadianModeFromHour(0), 'night');
+  assert.equal(getCircadianModeFromHour(5), 'night');
+});
+
+test('dietary compliance accurately detects gluten, lactose, vegan, and vegetarian violations', () => {
+  const sampleItem = {
+    id: 999991,
+    restaurantId: 'R001',
+    name: 'Risoto de Cogumelos',
+    category: 'Prato' as const,
+    price: 78,
+    description: 'Arroz arbóreo com manteiga e cogumelos.',
+    tags: ['vegetariano', 'sem glúten'],
+  };
+
+  assert.equal(isItemCompatibleWithRestrictions(sampleItem, ['Sem glúten']), true);
+  assert.equal(isItemCompatibleWithRestrictions(sampleItem, ['Vegetariano']), true);
+  assert.deepEqual(getItemRestrictionViolations(sampleItem, ['Sem lactose']), [
+    'Pode conter lactose',
+  ]);
+  assert.deepEqual(getItemRestrictionViolations(sampleItem, ['Vegano']), [
+    'Não vegano',
+  ]);
+});
+
+test('order metrics count both Destaque and Prato as mainDishCount and compute upsell accurately', () => {
+  const metrics = calculateOrderMetrics([
+    {
+      menuItemId: 1001,
+      name: 'Tagliatelle da Casa',
+      category: 'Destaque',
+      price: 94,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+    },
+    {
+      menuItemId: 1035,
+      name: 'Soda Italiana de Limão',
+      category: 'Bebida',
+      price: 22,
+      quantity: 1,
+      viaUpsellIA: true,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+    },
+  ]);
+
+  assert.equal(metrics.baseTicket, 94);
+  assert.equal(metrics.aiUpsellAmount, 22);
+  assert.equal(metrics.finalTicket, 116);
+  assert.equal(metrics.aiUpsellPercent, 23);
+  assert.equal(metrics.totalItems, 2);
+  assert.equal(metrics.aiItemCount, 1);
+  assert.equal(metrics.mainDishCount, 1);
+  assert.match(formatBRL(116), /116,00/);
+  assert.match(generateReservationCode(), /^IFD-\d{4}$/);
+});
+
+test('2-stage search preFilterRestaurants returns 15 relevant candidates for all 4 humanized shortcuts', () => {
+  const fariaLimaTop15 = preFilterRestaurants(PERSONA_SHORTCUTS[0].query, [], RESTAURANTS, 15);
+  assert.equal(fariaLimaTop15.length, 15);
+  assert.ok(
+    fariaLimaTop15.slice(0, 5).some((r) => r.neighborhood === 'Faria Lima'),
+    'Faria Lima shortcut must prioritize Faria Lima restaurants'
+  );
+
+  const belaVistaTop15 = preFilterRestaurants(PERSONA_SHORTCUTS[1].query, [], RESTAURANTS, 15);
+  assert.equal(belaVistaTop15.length, 15);
+  assert.ok(
+    belaVistaTop15.slice(0, 5).some((r) => r.neighborhood === 'Bela Vista'),
+    'Bela Vista shortcut must prioritize Bela Vista restaurants'
+  );
+
+  const wineTop15 = preFilterRestaurants(PERSONA_SHORTCUTS[2].query, [], RESTAURANTS, 15);
+  assert.equal(wineTop15.length, 15);
+  assert.ok(
+    wineTop15.slice(0, 5).some((r) => r.tags.includes('vinhos') || r.tags.includes('alta gastronomia')),
+    'Wine shortcut must prioritize wine-focused restaurants'
+  );
+
+  const osascoTop15 = preFilterRestaurants(PERSONA_SHORTCUTS[3].query, [], RESTAURANTS, 15);
+  assert.equal(osascoTop15.length, 15);
+  assert.ok(
+    osascoTop15
+      .slice(0, 5)
+      .some((r) => r.neighborhood.includes('Osasco') && r.avgTicket <= 55),
+    'Osasco <= R$50 shortcut must surface affordable Osasco restaurants'
+  );
+
+  const validated = validateAndHydrateVibeSearch(
+    [
+      { restaurantId: 'R999', matchScore: 99, motivoMatch: 'Fake', destaqueVibe: 'Fake' },
+      {
+        restaurantId: fariaLimaTop15[0].id,
+        matchScore: 95,
+        motivoMatch: 'Combina com o almoço tranquilo na Faria Lima.',
+        destaqueVibe: 'Tranquilo e ótimo serviço',
+      },
+    ],
+    PERSONA_SHORTCUTS[0].query,
+    [],
+    fariaLimaTop15
+  );
+  assert.equal(validated.hadInvalidIds, true);
+  assert.equal(validated.results.length, 3);
+  assert.equal(validated.results[0].restaurantId, fariaLimaTop15[0].id);
+  for (const res of validated.results) {
+    assert.ok(getRestaurantById(res.restaurantId));
+  }
+});
+
+test('sommelier pairs diverse non-wine drinks for casual/healthy concepts and respects dietary restrictions', () => {
+  const fitRest = RESTAURANTS.find((r) => r.concept === 'Saudável & Fit')!;
+  const fitMenu = getMenuByRestaurantId(fitRest.id);
+  const fitDish = fitMenu.find((i) => i.category === 'Prato')!;
+
+  const fitRec = fallbackSommelier([fitDish], fitRest, fitMenu, ['Sem lactose', 'Sem glúten']);
+  assert.ok(fitRec.drink, 'Must suggest a compatible drink');
+  assert.ok(fitRec.dessert, 'Must suggest a compatible light dessert');
+
+  const suggestedDrink = fitMenu.find((i) => i.id === fitRec.drink!.itemId)!;
+  const suggestedDessert = fitMenu.find((i) => i.id === fitRec.dessert!.itemId)!;
+
+  assert.equal(isItemCompatibleWithRestrictions(suggestedDrink, ['Sem lactose', 'Sem glúten']), true);
+  assert.equal(isItemCompatibleWithRestrictions(suggestedDessert, ['Sem lactose', 'Sem glúten']), true);
+  assert.ok(
+    !suggestedDrink.name.toLowerCase().includes('vinho') &&
+      !suggestedDrink.name.toLowerCase().includes('chianti'),
+    `Expected non-wine drink for Saudável & Fit, got ${suggestedDrink.name}`
+  );
+
+  const otherRest = RESTAURANTS.find((r) => r.id !== fitRest.id)!;
+  const foreignDrink = getMenuByRestaurantId(otherRest.id).find((i) => i.category === 'Bebida')!;
+
+  const validated = validateSommelierRecommendation(
+    {
+      drink: {
+        itemId: foreignDrink.id,
+        pitchHarmonizacao: 'Invalid foreign drink',
+        respostaPorQueCombina: 'Invalid',
+        notaAlergenicos: 'Invalid',
+      },
+      dessert: null,
+    },
+    [fitDish],
+    fitRest,
+    fitMenu,
+    ['Sem lactose']
+  );
+
+  assert.equal(validated.hadInvalidIds, true);
+  assert.ok(validated.recommendation.drink);
+  assert.ok(
+    fitMenu.some((i) => i.id === validated.recommendation.drink!.itemId),
+    'Validated drink must belong to the current restaurant'
+  );
+});
+
+test('deterministic coupon business rule covers all 6 buckets and return economics math', () => {
+  assert.deepEqual(calculateCouponRule(60, 5), {
+    discountPercent: 10,
+    maxCap: 20,
+    tierLabel: 'Fidelidade (até R$ 80)',
+    tipo: 'fidelizacao',
+  });
+  assert.deepEqual(calculateCouponRule(80, 4), {
+    discountPercent: 10,
+    maxCap: 20,
+    tierLabel: 'Fidelidade (até R$ 80)',
+    tipo: 'fidelizacao',
+  });
+  assert.deepEqual(calculateCouponRule(120, 5), {
+    discountPercent: 12,
+    maxCap: 35,
+    tierLabel: 'Fidelidade (R$ 81 a R$ 180)',
+    tipo: 'fidelizacao',
+  });
+  assert.deepEqual(calculateCouponRule(250, 4), {
+    discountPercent: 15,
+    maxCap: 55,
+    tierLabel: 'Fidelidade Premium (> R$ 180)',
+    tipo: 'fidelizacao',
+  });
+
+  assert.deepEqual(calculateCouponRule(75, 3), {
+    discountPercent: 15,
+    maxCap: 20,
+    tierLabel: 'Recuperação (até R$ 80)',
+    tipo: 'recuperacao',
+  });
+  assert.deepEqual(calculateCouponRule(150, 2), {
+    discountPercent: 20,
+    maxCap: 40,
+    tierLabel: 'Recuperação (R$ 81 a R$ 180)',
+    tipo: 'recuperacao',
+  });
+  assert.deepEqual(calculateCouponRule(220, 1), {
+    discountPercent: 25,
+    maxCap: 65,
+    tierLabel: 'Recuperação Prioritária (> R$ 180)',
+    tipo: 'recuperacao',
+  });
+
+  const econ = calculateReturnEconomics(150, { discountPercent: 12, maxCap: 35 });
+  assert.equal(econ.spentToday, 150);
+  assert.equal(econ.maxCouponCost, 35);
+  assert.equal(econ.expectedDiscountOnReturn, 18);
+  assert.equal(econ.estimatedIncrementalReturn, 132);
+});
+
+test('CRM campaign generator and validator enforce exact deterministic percentage, cap, and 15-day validity', () => {
+  const rest = RESTAURANTS[0];
+  const orderItems = [
+    {
+      menuItemId: 1001,
+      name: 'Tagliatelle ao Ragù',
+      category: 'Destaque' as const,
+      price: 120,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+    },
+  ];
+
+  const promoter = fallbackCrmCampaign(rest, orderItems, ['Sem lactose'], 5, ['Comida deliciosa']);
+  assert.equal(promoter.tipo, 'fidelizacao');
+  assert.equal(promoter.discountPercent, 12);
+  assert.equal(promoter.maxCap, 35);
+  assert.equal(promoter.validadeDias, 15);
+  assert.equal(promoter.economics.spentToday, 120);
+
+  const detractor = fallbackCrmCampaign(rest, orderItems, [], 2, ['Demorou muito']);
+  assert.equal(detractor.tipo, 'recuperacao');
+  assert.equal(detractor.discountPercent, 20);
+  assert.equal(detractor.maxCap, 40);
+  assert.equal(detractor.validadeDias, 15);
+  assert.equal(detractor.janelaEnvio, 'Imediato');
+  assert.ok(detractor.mensagem.toLowerCase().includes('portas'));
+
+  const validated = validateCrmCampaign(
+    {
+      titulo: 'Volta logo!',
+      mensagem: 'Que bom ter você por aqui, esperamos sua volta com carinho.',
+      discountPercent: 90,
+      maxCap: 500,
+      codigoCupom: 'TESTE12',
+    },
+    rest,
+    orderItems,
+    [],
+    5,
+    ['Ótimo atendimento']
+  );
+  assert.equal(validated.discountPercent, 12);
+  assert.equal(validated.maxCap, 35);
+  assert.equal(validated.validadeDias, 15);
+  assert.equal(validated.codigoCupom, 'TESTE12');
+});
+
+test('Mesa Colaborativa: guest generation, invite URL, per-person + shared bill split, participant-aware Sommelier, and individual vs full-table coupon tiers', () => {
+  // 1. Solo vs group guest generation
+  const soloGuests = buildInitialTableGuests(1, ['Sem glúten']);
+  assert.equal(soloGuests.length, 1);
+  assert.equal(soloGuests[0].name, 'Você');
+  assert.deepEqual(soloGuests[0].restrictions, ['Sem glúten']);
+
+  const groupGuests = buildInitialTableGuests(4, ['Sem glúten']);
+  assert.equal(groupGuests.length, 4);
+  assert.deepEqual(
+    groupGuests.map((g) => g.name),
+    ['Você', 'Ana', 'Bruno', 'Carla']
+  );
+  assert.deepEqual(groupGuests[0].restrictions, ['Sem glúten']);
+  assert.deepEqual(groupGuests[1].restrictions, []);
+  assert.equal(getGuestInitials('Ana'), 'AN');
+  assert.equal(getGuestInitials('Maria Clara'), 'MC');
+
+  // 2. Invite URL builder
+  const inviteUrl = buildTableInviteUrl('IFD-4821', 'http://localhost:3000');
+  assert.equal(inviteUrl, 'http://localhost:3000/?mesa=IFD-4821');
+
+  // 3. Collaborative bill split (individual + shared items split equally across 4 guests)
+  const groupOrders = [
+    {
+      menuItemId: 1001,
+      name: 'Prato do Host',
+      category: 'Destaque' as const,
+      price: 60,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: 1002,
+      name: 'Prato da Ana',
+      category: 'Prato' as const,
+      price: 50,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'guest-2',
+      orderedByName: 'Ana',
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: 1020,
+      name: 'Entrada Compartilhada',
+      category: 'Entrada' as const,
+      price: 40,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+      sharedWithTable: true,
+    },
+    {
+      menuItemId: 1025,
+      name: 'Prato do Bruno',
+      category: 'Prato' as const,
+      price: 60,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'guest-3',
+      orderedByName: 'Bruno',
+      sharedWithTable: false,
+    },
+  ];
+
+  const split = calculateTableSplit(groupOrders, groupGuests);
+  assert.equal(split.tableTotal, 210);
+  assert.equal(split.sharedTotal, 40);
+  assert.equal(split.sharedPerGuest, 10);
+  assert.equal(split.byGuest[0].totalShare, 70); // Você: 60 + 10
+  assert.equal(split.byGuest[1].totalShare, 60); // Ana: 50 + 10
+  assert.equal(split.byGuest[2].totalShare, 70); // Bruno: 60 + 10
+  assert.equal(split.byGuest[3].totalShare, 10); // Carla: 0 + 10
+
+  // 4. Participant-aware Sommelier speaks directly to Ana and respects Sem lactose
+  const rest = RESTAURANTS[0];
+  const menu = getMenuByRestaurantId(rest.id);
+  const dish = menu.find((i) => i.category === 'Prato')!;
+  const anaSommelier = fallbackSommelier([dish], rest, menu, ['Sem lactose'], {
+    activeGuestName: 'Ana',
+    isHost: false,
+    guestCount: 4,
+    tableDishNames: [dish.name],
+  });
+  assert.ok(anaSommelier.drink);
+  assert.ok(
+    anaSommelier.drink.pitchHarmonizacao.includes('Ana'),
+    `Expected Sommelier drink pitch to address Ana, got: ${anaSommelier.drink.pitchHarmonizacao}`
+  );
+  const anaDrinkItem = menu.find((m) => m.id === anaSommelier.drink!.itemId)!;
+  assert.equal(isItemCompatibleWithRestrictions(anaDrinkItem, ['Sem lactose']), true);
+
+  // 5. Coupon calculation respects individual share (R$ 70 -> 10% cap 20) vs full table (R$ 210 -> 15% cap 55)
+  const individualCoupon = fallbackCrmCampaign(rest, groupOrders, [], 5, [], {
+    spentOverride: split.byGuest[0].totalShare,
+    evaluatorName: 'Você',
+    isHost: true,
+  });
+  assert.equal(individualCoupon.discountPercent, 10);
+  assert.equal(individualCoupon.maxCap, 20);
+  assert.equal(individualCoupon.economics.spentToday, 70);
+
+  const fullTableCoupon = fallbackCrmCampaign(rest, groupOrders, [], 5, [], {
+    spentOverride: split.tableTotal,
+    evaluatorName: 'Você',
+    isHost: true,
+  });
+  assert.equal(fullTableCoupon.discountPercent, 15);
+  assert.equal(fullTableCoupon.maxCap, 55);
+  assert.equal(fullTableCoupon.economics.spentToday, 210);
+});
+
+test('Real ?mesa= deep link: UTF-8 round-trip for 10 guests + order items, compact URL, and safe corrupted payload handling', () => {
+  const rest = RESTAURANTS[0];
+  const menu = getMenuByRestaurantId(rest.id);
+  const destaque = menu.find((i) => i.category === 'Destaque')!;
+  const bebida = menu.find((i) => i.category === 'Bebida')!;
+
+  // Build 10 guests with Portuguese accented names and individual restrictions
+  let guests = buildInitialTableGuests(10, ['Sem glúten']);
+  assert.equal(guests.length, MAX_GUESTS_PER_TABLE);
+  guests = guests.map((g, idx) =>
+    idx === 1
+      ? { ...g, name: 'João André', restrictions: ['Sem lactose'] }
+      : idx === 2
+        ? { ...g, name: 'Conceição', restrictions: ['Vegano', 'Sem glúten'] }
+        : g
+  );
+
+  // Verify addTableGuest caps strictly at 10
+  assert.equal(addTableGuest(guests).length, 10);
+
+  const days = getUpcomingReservationDays(new Date(2026, 2, 27), 4);
+  assert.equal(days.length, 4);
+  assert.equal(days[0].shortDate, '27/03');
+  assert.equal(days[0].isToday, true);
+  assert.equal(days[1].shortDate, '28/03');
+
+  const benefit = getBookingBenefitForRestaurant(rest);
+  assert.ok(benefit.badge.length > 0 && benefit.rule.length > 10);
+
+  const reservation = {
+    code: 'IFD-7721',
+    restaurantId: rest.id,
+    restaurantName: rest.name,
+    neighborhood: rest.neighborhood,
+    cuisine: rest.cuisine,
+    dateIso: days[1].iso,
+    dateLabel: days[1].shortDate,
+    timeSlot: '20:30',
+    guests: guests.length,
+    seatingArea: 'Área silenciosa' as const,
+    specialNote: 'Mesa perto da janela, aniversário do João',
+    bookingBenefit: benefit,
+    restrictions: ['Sem glúten' as const],
+    tableGuests: guests,
+    createdAt: new Date().toISOString(),
+  };
+
+  const orderItems = [
+    {
+      menuItemId: destaque.id,
+      name: destaque.name,
+      category: destaque.category,
+      price: destaque.price,
+      quantity: 2,
+      viaUpsellIA: false,
+      orderedByGuestId: guests[0].id,
+      orderedByName: guests[0].name,
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: bebida.id,
+      name: bebida.name,
+      category: bebida.category,
+      price: bebida.price,
+      quantity: 1,
+      viaUpsellIA: true,
+      orderedByGuestId: guests[1].id,
+      orderedByName: guests[1].name,
+      sharedWithTable: true,
+    },
+  ];
+
+  // Build real shareable link using ?code=IFD-7721&mesa=... query params
+  const link = buildTableInviteLink(reservation, orderItems, 'http://localhost:3000/');
+  assert.ok(link.startsWith('http://localhost:3000/?code=IFD-7721&mesa='));
+  assert.ok(link.length < 780, `Expected compact link under 780 chars, got ${link.length}`);
+
+  const url = new URL(link);
+  assert.equal(url.searchParams.get('code'), 'IFD-7721');
+  const rawMesa = url.searchParams.get('mesa');
+  assert.ok(rawMesa);
+
+  const decoded = decodeTableInvite(rawMesa);
+  assert.ok(decoded);
+  assert.equal(decoded.rid, rest.id);
+  assert.equal(decoded.code, 'IFD-7721');
+  assert.equal(decoded.time, '20:30');
+  assert.equal(decoded.area, 'Área silenciosa');
+  assert.equal(decoded.note, 'Mesa perto da janela, aniversário do João');
+  assert.equal(decoded.guests.length, 10);
+  assert.equal(decoded.guests[1].name, 'João André');
+  assert.deepEqual(decoded.guests[1].restrictions, ['Sem lactose']);
+  assert.equal(decoded.guests[2].name, 'Conceição');
+  assert.deepEqual(decoded.guests[2].restrictions, ['Vegano', 'Sem glúten']);
+  assert.equal(decoded.items.length, 2);
+
+  const hydrated = hydrateInvitePayload(decoded);
+  assert.ok(hydrated);
+  assert.equal(hydrated.reservation.restaurantId, rest.id);
+  assert.equal(hydrated.reservation.guests, 10);
+  assert.equal(hydrated.reservation.seatingArea, 'Área silenciosa');
+  assert.equal(hydrated.orderItems.length, 2);
+  assert.equal(hydrated.orderItems[0].quantity, 2);
+  assert.equal(hydrated.orderItems[1].sharedWithTable, true);
+  assert.equal(hydrated.orderItems[1].viaUpsellIA, true);
+
+  // Corrupted / invalid payloads fail gracefully with null (never throw)
+  assert.equal(decodeTableInvite(''), null);
+  assert.equal(decodeTableInvite('CORROMPIDO!!!@@@###'), null);
+  const badRid = encodeTableInvite({
+    rid: 'R999999',
+    code: 'IFD-0000',
+    time: '19:00',
+    guests: [{ id: 'host', name: 'Você', restrictions: [] }],
+    items: [],
+  });
+  const decodedBad = decodeTableInvite(badRid);
+  assert.ok(decodedBad);
+  assert.equal(hydrateInvitePayload(decodedBad), null);
+
+  // removeLastIdleGuest removes last guest without orders and protects guests with orders
+  const threeGuests = buildInitialTableGuests(3, []);
+  const ordersForGuest3 = [
+    {
+      menuItemId: destaque.id,
+      name: destaque.name,
+      category: destaque.category,
+      price: destaque.price,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: threeGuests[2].id, // Bruno has an order
+      orderedByName: threeGuests[2].name,
+      sharedWithTable: false,
+    },
+  ];
+  // Should remove Ana (guest-2, idle) while keeping Bruno (guest-3, has order)
+  const afterRemove1 = removeLastIdleGuest(threeGuests, ordersForGuest3);
+  assert.equal(afterRemove1.removed?.id, threeGuests[1].id);
+  assert.equal(afterRemove1.guests.length, 2);
+  // Trying to remove again fails because only host + Bruno (with order) remain
+  const afterRemove2 = removeLastIdleGuest(afterRemove1.guests, ordersForGuest3);
+  assert.equal(afterRemove2.removed, null);
+  assert.equal(afterRemove2.guests.length, 2);
+});
+
+test('Meal period semantics: detectMealIntent overrides Night Mode for lunch/happy hour, preserves exact times, and keeps benefits & copy coherent', () => {
+  // 1. Lunch detection (overrides Night Mode!)
+  const lunchSimple = detectMealIntent('almoço barato na Vila Olímpia para 4 pessoas');
+  assert.equal(lunchSimple.period, 'almoco');
+  assert.equal(lunchSimple.preferredTime, '12:30');
+  assert.equal(resolveEffectiveMealPeriod(lunchSimple, 'night'), 'almoco');
+  assert.deepEqual(MEAL_PERIOD_SLOTS.almoco, [
+    '11:30',
+    '12:00',
+    '12:30',
+    '13:00',
+    '13:30',
+    '14:00',
+  ]);
+  assert.equal(
+    getDefaultTimeForPeriod('almoco', lunchSimple.preferredTime),
+    '12:30'
+  );
+
+  // Exact lunch hour cited
+  const lunch13 = detectMealIntent('executivo na Faria Lima às 13h');
+  assert.equal(lunch13.period, 'almoco');
+  assert.equal(lunch13.preferredTime, '13:00');
+  assert.equal(getDefaultTimeForPeriod('almoco', lunch13.preferredTime), '13:00');
+
+  const lunchMeioDia = detectMealIntent('quero almoçar meio-dia em Pinheiros');
+  assert.equal(lunchMeioDia.period, 'almoco');
+  assert.equal(lunchMeioDia.preferredTime, '12:30');
+
+  // 2. Happy Hour detection
+  const hh = detectMealIntent('happy hour pós-expediente na Vila Madalena');
+  assert.equal(hh.period, 'happy_hour');
+  assert.equal(hh.preferredTime, '18:00');
+  assert.equal(resolveEffectiveMealPeriod(hh, 'night'), 'happy_hour');
+  assert.deepEqual(MEAL_PERIOD_SLOTS.happy_hour, [
+    '17:00',
+    '17:30',
+    '18:00',
+    '18:30',
+    '19:00',
+  ]);
+
+  const hh1730 = detectMealIntent('fim de tarde 17h30 no Itaim');
+  assert.equal(hh1730.period, 'happy_hour');
+  assert.equal(hh1730.preferredTime, '17:30');
+
+  // 3. Dinner detection
+  const dinner = detectMealIntent('jantar romântico nos Jardins às 20h30');
+  assert.equal(dinner.period, 'jantar');
+  assert.equal(dinner.preferredTime, '20:30');
+  assert.equal(resolveEffectiveMealPeriod(dinner, 'day'), 'jantar');
+  assert.deepEqual(MEAL_PERIOD_SLOTS.jantar, [
+    '19:00',
+    '19:30',
+    '20:00',
+    '20:30',
+    '21:00',
+    '21:30',
+  ]);
+
+  // 4. Undefined period falls back cleanly to circadian mode
+  const undef = detectMealIntent('restaurante italiano na Bela Vista');
+  assert.equal(undef.period, 'indefinido');
+  assert.equal(undef.preferredTime, null);
+  assert.equal(resolveEffectiveMealPeriod(undef, 'day'), 'almoco');
+  assert.equal(resolveEffectiveMealPeriod(undef, 'night'), 'jantar');
+
+  // 5. Turn-coherent booking benefits
+  const rest = RESTAURANTS.find((r) => r.concept === 'Italiana')!;
+  const lunchBenefit = getBookingBenefitForRestaurant(rest, 'almoco');
+  const hhBenefit = getBookingBenefitForRestaurant(rest, 'happy_hour');
+  const dinnerBenefit = getBookingBenefitForRestaurant(rest, 'jantar');
+  assert.ok(lunchBenefit.rule.toLowerCase().includes('almoço'));
+  assert.ok(hhBenefit.rule.toLowerCase().includes('happy hour'));
+  assert.ok(dinnerBenefit.rule.toLowerCase().includes('jantar'));
+
+  // 6. Fallback Vibe Search copy respects lunch vs dinner coherence
+  const lunchPre = preFilterRestaurantsWithGeo(
+    'almoço barato na Vila Olímpia',
+    [],
+    RESTAURANTS,
+    15
+  );
+  assert.equal(lunchPre.detectedMealIntent.period, 'almoco');
+  const lunchResults = fallbackVibeSearch(
+    'almoço barato na Vila Olímpia',
+    [],
+    lunchPre.candidates,
+    lunchPre.detectedLocation
+  );
+  for (const r of lunchResults) {
+    assert.ok(
+      !r.motivoMatch.toLowerCase().includes('jantar'),
+      `Lunch motivoMatch must not mention jantar: ${r.motivoMatch}`
+    );
+  }
+
+  const dinnerPre = preFilterRestaurantsWithGeo(
+    'jantar barato na Vila Olímpia',
+    [],
+    RESTAURANTS,
+    15
+  );
+  assert.equal(dinnerPre.detectedMealIntent.period, 'jantar');
+  const dinnerResults = fallbackVibeSearch(
+    'jantar barato na Vila Olímpia',
+    [],
+    dinnerPre.candidates,
+    dinnerPre.detectedLocation
+  );
+  for (const r of dinnerResults) {
+    assert.ok(
+      !r.motivoMatch.toLowerCase().includes('almoço'),
+      `Dinner motivoMatch must not mention almoço: ${r.motivoMatch}`
+    );
+  }
+});
+
+test('Smart budget parsing: individual vs group total budget and preFilterRestaurantsWithGeo division', () => {
+  // 1. Implicit per-person ("almoço barato até R$ 50")
+  const b1 = extractBudgetIntent('almoço barato até R$ 50 na Vila Olímpia', 1);
+  assert.ok(b1);
+  assert.equal(b1.mode, 'per_person');
+  assert.equal(b1.rawAmount, 50);
+  assert.equal(b1.perPersonMax, 50);
+
+  // 2. Explicit per-person even with group size ("até R$ 80 por pessoa para 4 pessoas")
+  const b2 = extractBudgetIntent('jantar até R$ 80 por pessoa para 4 pessoas nos Jardins', 4);
+  assert.ok(b2);
+  assert.equal(b2.mode, 'per_person');
+  assert.equal(b2.rawAmount, 80);
+  assert.equal(b2.perPersonMax, 80);
+
+  // 3. Explicit group total ("até R$ 200 no total para 4 pessoas" -> R$ 50/pessoa)
+  const b3 = extractBudgetIntent('almoço até R$ 200 no total para 4 pessoas na Vila Olímpia', 4);
+  assert.ok(b3);
+  assert.equal(b3.mode, 'group_total');
+  assert.equal(b3.rawAmount, 200);
+  assert.equal(b3.perPersonMax, 50);
+  assert.equal(b3.guestCountUsed, 4);
+
+  // 4. preFilterRestaurantsWithGeo applies per-person ceiling of R$ 50 from R$ 200 total / 4
+  const pre = preFilterRestaurantsWithGeo(
+    'almoço até R$ 200 no total para 4 pessoas na Vila Olímpia',
+    [],
+    RESTAURANTS,
+    15
+  );
+  assert.equal(pre.extractedGuests, 4);
+  assert.equal(pre.budgetIntent?.mode, 'group_total');
+  assert.equal(pre.budgetIntent?.perPersonMax, 50);
+  assert.ok(
+    pre.candidates.slice(0, 5).some((r) => r.avgTicket <= 55),
+    `Expected top candidates to include avgTicket <= 55, got: ${pre.candidates
+      .slice(0, 5)
+      .map((r) => `${r.name}(R$${r.avgTicket})`)
+      .join(', ')}`
+  );
+});
+
+test('Named companion extraction: detects real names + inline restrictions, ignores places/generics, infers guest count, and pre-fills Mesa Colaborativa cleanly', () => {
+  // 1. Single named companion
+  const c1 = extractCompanionsFallback('vou jantar com o emanuel em Pinheiros');
+  assert.deepEqual(c1, [{ name: 'Emanuel', restrictions: [] }]);
+  assert.equal(resolveEffectiveGuestCount(null, c1), 2);
+
+  // 2. Multiple companions + inline dietary restriction + SP neighborhood (never confuses Vila Olímpia)
+  const c2 = extractCompanionsFallback(
+    'almoço com a Maria e o Pedro que é vegano na Vila Olímpia'
+  );
+  assert.deepEqual(c2, [
+    { name: 'Maria', restrictions: [] },
+    { name: 'Pedro', restrictions: ['Vegano'] },
+  ]);
+  assert.equal(resolveEffectiveGuestCount(null, c2), 3);
+
+  // 3. Generic terms MUST return empty array
+  assert.deepEqual(extractCompanionsFallback('jantar com minha esposa nos Jardins'), []);
+  assert.deepEqual(extractCompanionsFallback('happy hour com amigos na Vila Madalena'), []);
+  assert.deepEqual(extractCompanionsFallback('almoço barato na Bela Vista para 4 pessoas'), []);
+  assert.deepEqual(extractCompanionsFallback('jantar com a família em Moema'), []);
+
+  // 4. Sanitizer filters invalid names & deduplicates
+  const sanitized = sanitizeExtractedCompanions([
+    { name: 'emanuel', restrictions: [] },
+    { name: 'Vila Olímpia', restrictions: [] },
+    { name: 'Emanuel', restrictions: ['Sem lactose'] },
+    { name: 'sofia', restrictions: ['Vegano', 'invalid-tag'] },
+  ]);
+  assert.deepEqual(sanitized, [
+    { name: 'Emanuel', restrictions: [] },
+    { name: 'Sofia', restrictions: ['Vegano'] },
+  ]);
+
+  // 5. buildInitialTableGuests fills real names first, avoids colliding with default 'Ana', preserves restrictions
+  const guests = buildInitialTableGuests(4, ['Sem glúten'], [
+    { name: 'Emanuel', restrictions: [] },
+    { name: 'Ana', restrictions: ['Sem lactose'] },
+  ]);
+  assert.equal(guests.length, 4);
+  assert.deepEqual(
+    guests.map((g) => g.name),
+    ['Você', 'Emanuel', 'Ana', 'Bruno']
+  );
+  assert.deepEqual(guests[0].restrictions, ['Sem glúten']);
+  assert.deepEqual(guests[1].restrictions, []);
+  assert.deepEqual(guests[2].restrictions, ['Sem lactose']);
+  assert.equal(getGuestInitials(guests[1].name), 'EM');
+});
+
+test('Firebase RTDB REST sync serialization: clean URL, non-colliding concurrent keys, guestsMap/itemsMap round-trip, and full-table coupon tier jump', () => {
+  // 1. Configurable DB URL has no trailing slash
+  assert.ok(FIREBASE_DB_URL.startsWith('https://'));
+  assert.ok(!FIREBASE_DB_URL.endsWith('/'));
+  assert.equal(sanitizeRtdbKey('guest.2/foo#bar$baz'), 'guest_2_foo_bar_baz');
+
+  // 2. Concurrent item keys for two phones ordering the exact same dish NEVER collide
+  const hostKey = getCloudOrderItemKey({
+    orderedByGuestId: 'host',
+    menuItemId: 1001,
+    sharedWithTable: false,
+  });
+  const emanuelKey = getCloudOrderItemKey({
+    orderedByGuestId: 'guest-2',
+    menuItemId: 1001,
+    sharedWithTable: false,
+  });
+  const sharedKey = getCloudOrderItemKey({
+    orderedByGuestId: 'host',
+    menuItemId: 1001,
+    sharedWithTable: true,
+  });
+  assert.equal(hostKey, 'host_1001_indiv');
+  assert.equal(emanuelKey, 'guest-2_1001_indiv');
+  assert.equal(sharedKey, 'host_1001_shared');
+  assert.notEqual(hostKey, emanuelKey);
+  assert.notEqual(hostKey, sharedKey);
+
+  // 3. Cloud payload round-trip preserves guests order, restrictions, and both guests' items
+  const rest = RESTAURANTS[0];
+  const menu = getMenuByRestaurantId(rest.id);
+  const dishA = menu.find((i) => i.category === 'Destaque')!;
+  const dishB = menu.find((i) => i.category === 'Prato')!;
+  const tableGuests = buildInitialTableGuests(2, ['Sem glúten'], [
+    { name: 'Emanuel', restrictions: ['Vegano'] },
+  ]);
+  const reservation = {
+    code: 'IFD-9021',
+    restaurantId: rest.id,
+    restaurantName: rest.name,
+    neighborhood: rest.neighborhood,
+    cuisine: rest.cuisine,
+    dateIso: '2026-11-27',
+    dateLabel: '27/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 2,
+    seatingArea: 'Varanda' as const,
+    specialNote: 'Mesa perto do jardim',
+    bookingBenefit: getBookingBenefitForRestaurant(rest, 'jantar'),
+    restrictions: ['Sem glúten' as const],
+    tableGuests,
+    createdAt: new Date().toISOString(),
+  };
+
+  const orderItems = [
+    {
+      menuItemId: dishA.id,
+      name: dishA.name,
+      category: dishA.category,
+      price: 133,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: dishB.id,
+      name: dishB.name,
+      category: dishB.category,
+      price: 84,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: tableGuests[1].id,
+      orderedByName: 'Emanuel',
+      sharedWithTable: false,
+    },
+  ];
+
+  const cloudPayload = buildCloudTablePayload(reservation, orderItems);
+  assert.equal(Object.keys(cloudPayload.guestsMap).length, 2);
+  assert.equal(Object.keys(cloudPayload.itemsMap).length, 2);
+
+  const parsed = parseCloudTablePayload(cloudPayload);
+  assert.ok(parsed);
+  assert.equal(parsed.reservation.code, 'IFD-9021');
+  assert.equal(parsed.reservation.restaurantId, rest.id);
+  assert.deepEqual(
+    parsed.guests.map((g) => g.name),
+    ['Você', 'Emanuel']
+  );
+  assert.deepEqual(parsed.guests[1].restrictions, ['Vegano']);
+  assert.equal(parsed.tableItems.length, 2);
+
+  // Structural sync signature matches before and after round-trip
+  assert.equal(
+    computeTableSyncSignature(tableGuests, orderItems),
+    computeTableSyncSignature(parsed.guests, parsed.tableItems)
+  );
+
+  // 4. Act 3 checkout split & "Vou pagar a conta toda" coupon tier recalculation
+  const split = calculateTableSplit(parsed.tableItems, parsed.guests);
+  assert.equal(split.byGuest[0].individualTotal, 133);
+  assert.equal(split.byGuest[1].individualTotal, 84);
+  assert.equal(split.sharedTotal, 0);
+  assert.equal(split.tableTotal, 217);
+
+  // Individual share (R$ 133) -> 12% OFF cap R$ 35
+  const indivCoupon = calculateCouponRule(split.byGuest[0].totalShare, 5);
+  assert.equal(indivCoupon.discountPercent, 12);
+  assert.equal(indivCoupon.maxCap, 35);
+
+  // Full table (R$ 217 > R$ 180) -> automatically jumps to 15% OFF cap R$ 55!
+  const fullTableCoupon = calculateCouponRule(split.tableTotal, 5);
+  assert.equal(fullTableCoupon.discountPercent, 15);
+  assert.equal(fullTableCoupon.maxCap, 55);
+});
+
+
