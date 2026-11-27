@@ -78,6 +78,17 @@ export interface VibeMatchResult {
 
 export type SearchDetectedLocation = DetectedSearchLocation;
 
+export interface ActiveUserLocation {
+  mode: 'gps' | 'manual';
+  lat: number;
+  lng: number;
+  label: string;
+  locationKey: string;
+  fromLabel: string;
+  inLabel: string;
+  zona: SpMacroZone;
+}
+
 export type SeatingArea = 'Principal' | 'Varanda' | 'Área silenciosa' | 'Balcão';
 
 export interface BookingBenefit {

@@ -1,12 +1,15 @@
 import {
+  activeLocationToSearchLocation,
   detectLocationInQuery,
   extractGuestCountFromQuery,
   FORBIDDEN_GENERIC_GEO_WORDS,
+  formatExactDistanceShort,
   haversineDistanceKm,
   normalizeGeoText,
   type DetectedSearchLocation,
 } from '../data/spGeo.ts';
 import type {
+  ActiveUserLocation,
   CrmCampaign,
   DietaryRestriction,
   ExtractedCompanion,
@@ -369,19 +372,25 @@ function scoreRestaurantsForQuery(
 }
 
 /**
- * Full Stage 1 geographic engine:
- * - Detects neighborhood / hub / macro-zone (longest-match first, no false positives on "vila"/"jardim"/"centro")
- * - Filters strictly by Haversine radius (3.5 km -> 5 km -> hard cap 6 km)
- * - Extracts requested guest count ("para 4 pessoas", "casal", etc.)
- * - Returns the top 15 candidates annotated with real `distanceKm`
+ * Full Stage 1 geographic engine with 3-level Priority Rule:
+ * 1. Explicit neighborhood / hub / macro-zone written in the query (highest priority)
+ * 2. Active user location (GPS or manually selected neighborhood) when query cites no neighborhood
+ * 3. Entire SP + Grande SP catalog when neither is provided
  */
 export function preFilterRestaurantsWithGeo(
   query: string,
   restrictions: DietaryRestriction[],
   allRestaurants: Restaurant[],
-  limit = 15
+  limit = 15,
+  activeLocation?: ActiveUserLocation | null
 ): GeoPreFilterOutput {
-  const detectedLocation = detectLocationInQuery(query);
+  const queryLocation = detectLocationInQuery(query);
+  const detectedLocation: DetectedSearchLocation | null = queryLocation
+    ? { ...queryLocation, source: 'query' }
+    : activeLocation
+      ? activeLocationToSearchLocation(activeLocation)
+      : null;
+
   const explicitGuests = extractGuestCountFromQuery(query);
   const extractedCompanions = extractCompanionsFallback(query);
   const extractedGuests = resolveEffectiveGuestCount(
@@ -427,9 +436,16 @@ export function preFilterRestaurants(
   query: string,
   restrictions: DietaryRestriction[],
   allRestaurants: Restaurant[],
-  limit = 15
+  limit = 15,
+  activeLocation?: ActiveUserLocation | null
 ): GeoCandidateRestaurant[] {
-  return preFilterRestaurantsWithGeo(query, restrictions, allRestaurants, limit).candidates;
+  return preFilterRestaurantsWithGeo(
+    query,
+    restrictions,
+    allRestaurants,
+    limit,
+    activeLocation
+  ).candidates;
 }
 
 function buildNaturalProximityReason(
@@ -459,6 +475,10 @@ function buildNaturalProximityReason(
 
   if (detectedLocation && typeof restaurant.distanceKm === 'number') {
     if (detectedLocation.kind === 'place') {
+      if (detectedLocation.source === 'gps') {
+        const distShort = formatExactDistanceShort(restaurant.distanceKm);
+        return `Fica em ${restaurant.neighborhood}, a só ${distShort} de você, e ${detail}.`;
+      }
       if (restaurant.distanceKm < 0.8) {
         const lowerPrep =
           detectedLocation.inLabel.charAt(0).toLowerCase() +

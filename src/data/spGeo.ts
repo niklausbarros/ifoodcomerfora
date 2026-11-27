@@ -27,7 +27,31 @@ export interface DetectedSearchLocation {
   lat: number;
   lng: number;
   zona: SpMacroZone;
+  source?: 'query' | 'gps' | 'manual';
 }
+
+export const SP_CENTER_COORDS = {
+  lat: -23.5505,
+  lng: -46.6333,
+} as const;
+
+export const GRANDE_SP_MAX_RADIUS_KM = 45;
+
+export interface PopularNeighborhoodChip {
+  key: string;
+  label: string;
+}
+
+export const POPULAR_NEIGHBORHOOD_CHIPS: PopularNeighborhoodChip[] = [
+  { key: 'faria-lima', label: 'Faria Lima' },
+  { key: 'vila-olimpia', label: 'Vila Olímpia' },
+  { key: 'bela-vista', label: 'Bela Vista' },
+  { key: 'pinheiros', label: 'Pinheiros' },
+  { key: 'paulista', label: 'Paulista' },
+  { key: 'itaim-bibi', label: 'Itaim Bibi' },
+  { key: 'moema', label: 'Moema' },
+  { key: 'centro-osasco', label: 'Osasco' },
+];
 
 export const SP_GEO_LOCATIONS: SpGeoLocation[] = [
   // Zona Sul / Eixo Corporativo (13)
@@ -684,12 +708,27 @@ export function haversineDistanceKm(
   return Number((R * c).toFixed(2));
 }
 
+export function formatExactDistanceShort(distanceKm: number): string {
+  const safeKm = Math.max(0, Number.isFinite(distanceKm) ? distanceKm : 0);
+  if (safeKm < 1) {
+    const meters = Math.max(50, Math.round((safeKm * 1000) / 10) * 10);
+    return `${meters} m`;
+  }
+  return `${safeKm.toFixed(1).replace('.', ',')} km`;
+}
+
 export function formatDistanceBadge(
   distanceKm: number,
   location: DetectedSearchLocation
 ): string {
   if (location.kind === 'macro') {
     return location.inLabel;
+  }
+  if (location.source === 'gps') {
+    return `${formatExactDistanceShort(distanceKm)} de você`;
+  }
+  if (location.source === 'manual') {
+    return `${formatExactDistanceShort(distanceKm)} ${location.fromLabel}`;
   }
   if (distanceKm < 0.8) {
     return location.inLabel;
@@ -760,4 +799,131 @@ export function getGeoAnchorForCatalogRegion(regionName: string): SpGeoLocation 
 
   // Fallback to Paulista center if ever unmapped
   return SP_GEO_LOCATIONS.find((l) => l.key === 'paulista')!;
+}
+
+export function getSpGeoLocationByKey(key: string): SpGeoLocation | null {
+  return SP_GEO_LOCATIONS.find((loc) => loc.key === key) ?? null;
+}
+
+export interface NearestSpLookup {
+  location: SpGeoLocation;
+  distanceKm: number;
+  distanceToSpCenterKm: number;
+  isWithinGrandeSp: boolean;
+}
+
+/**
+ * Finds the closest São Paulo / Grande SP neighborhood to arbitrary GPS coordinates
+ * and checks whether the user is within the 45 km Grande SP coverage radius.
+ */
+export function findNearestSpNeighborhood(lat: number, lng: number): NearestSpLookup {
+  const distanceToSpCenterKm = haversineDistanceKm(
+    lat,
+    lng,
+    SP_CENTER_COORDS.lat,
+    SP_CENTER_COORDS.lng
+  );
+
+  let bestLocation = SP_GEO_LOCATIONS[0];
+  let bestDistanceKm = haversineDistanceKm(lat, lng, bestLocation.lat, bestLocation.lng);
+
+  for (let i = 1; i < SP_GEO_LOCATIONS.length; i += 1) {
+    const loc = SP_GEO_LOCATIONS[i];
+    const dist = haversineDistanceKm(lat, lng, loc.lat, loc.lng);
+    if (dist < bestDistanceKm) {
+      bestDistanceKm = dist;
+      bestLocation = loc;
+    }
+  }
+
+  return {
+    location: bestLocation,
+    distanceKm: bestDistanceKm,
+    distanceToSpCenterKm,
+    isWithinGrandeSp: distanceToSpCenterKm <= GRANDE_SP_MAX_RADIUS_KM,
+  };
+}
+
+/**
+ * Accent-insensitive live filter over all 42+ SP / Grande SP neighborhoods.
+ */
+export function filterSpGeoLocations(searchText: string): SpGeoLocation[] {
+  const normalized = normalizeGeoText(searchText);
+  if (!normalized) return SP_GEO_LOCATIONS;
+
+  return SP_GEO_LOCATIONS.filter((loc) => {
+    if (normalizeGeoText(loc.name).includes(normalized)) return true;
+    if (normalizeGeoText(loc.zona).includes(normalized)) return true;
+    return loc.aliases.some((alias) => normalizeGeoText(alias).includes(normalized));
+  });
+}
+
+export function activeLocationToSearchLocation(active: {
+  mode: 'gps' | 'manual';
+  lat: number;
+  lng: number;
+  label: string;
+  locationKey: string;
+  fromLabel: string;
+  inLabel: string;
+  zona: SpMacroZone;
+}): DetectedSearchLocation {
+  return {
+    kind: 'place',
+    key: active.locationKey,
+    name: active.label,
+    fromLabel: active.fromLabel,
+    inLabel: active.inLabel,
+    headerLabel:
+      active.mode === 'gps'
+        ? `3 lugares pertinho de você (${active.label})`
+        : `3 lugares pertinho ${active.fromLabel}`,
+    lat: active.lat,
+    lng: active.lng,
+    zona: active.zona,
+    source: active.mode,
+  };
+}
+
+/**
+ * Returns the closest N restaurants from arbitrary coordinates using Haversine,
+ * preferring distinct concepts when distances are very close for visual diversity.
+ */
+export function getNearbyRestaurants<
+  T extends { id: string; lat: number; lng: number; concept: string }
+>(
+  restaurants: T[],
+  lat: number,
+  lng: number,
+  count = 4
+): Array<T & { distanceKm: number }> {
+  const withDist = restaurants
+    .map((r) => ({
+      ...r,
+      distanceKm: haversineDistanceKm(lat, lng, r.lat, r.lng),
+    }))
+    .sort((a, b) => {
+      if (a.distanceKm !== b.distanceKm) return a.distanceKm - b.distanceKm;
+      return a.id.localeCompare(b.id);
+    });
+
+  const chosen: Array<T & { distanceKm: number }> = [];
+  const usedConcepts = new Set<string>();
+
+  for (const r of withDist) {
+    if (chosen.length >= count) break;
+    if (!usedConcepts.has(r.concept)) {
+      chosen.push(r);
+      usedConcepts.add(r.concept);
+    }
+  }
+
+  for (const r of withDist) {
+    if (chosen.length >= count) break;
+    if (!chosen.some((c) => c.id === r.id)) {
+      chosen.push(r);
+    }
+  }
+
+  return chosen.sort((a, b) => a.distanceKm - b.distanceKm);
 }

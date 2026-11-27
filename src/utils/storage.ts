@@ -127,10 +127,23 @@ export function loadJourneyState(): PersistedJourneyState {
   }
 }
 
+export function sanitizeJourneyStateForStorage(
+  state: PersistedJourneyState
+): PersistedJourneyState {
+  if (state.detectedLocation?.source === 'gps') {
+    return {
+      ...state,
+      detectedLocation: null,
+    };
+  }
+  return state;
+}
+
 export function saveJourneyState(state: PersistedJourneyState): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    const safeState = sanitizeJourneyStateForStorage(state);
+    window.localStorage.setItem(STORAGE_KEY, JSON.stringify(safeState));
   } catch {
     // Ignore storage quota errors in sandboxed iframes
   }

@@ -88,15 +88,77 @@ async function startServer() {
     }
 
     // Stage 1: Strict Haversine geo pre-filter narrows 160 restaurants to the 15 closest & best candidates
+    // Priority 1: Explicit neighborhood in query ALWAYS wins over active location
     const explicitGuestsFromQuery = extractGuestCountFromQuery(query);
+    const preFilterOut = preFilterRestaurantsWithGeo(query, restrictions, RESTAURANTS, 15);
+
+    let candidates15 = preFilterOut.candidates;
+    let detectedLocation = preFilterOut.detectedLocation;
     const {
-      candidates: candidates15,
-      detectedLocation,
       extractedGuests: fallbackExtractedGuests,
       extractedCompanions: fallbackCompanions,
       budgetIntent,
       detectedMealIntent,
-    } = preFilterRestaurantsWithGeo(query, restrictions, RESTAURANTS, 15);
+    } = preFilterOut;
+
+    // Priority 2: If query did NOT mention a neighborhood, use LGPD-safe clientGeoContext (no raw GPS lat/lng!)
+    const rawGeoCtx = req.body?.clientGeoContext;
+    if (
+      !detectedLocation &&
+      rawGeoCtx &&
+      typeof rawGeoCtx === 'object' &&
+      (rawGeoCtx.source === 'gps' || rawGeoCtx.source === 'manual') &&
+      typeof rawGeoCtx.neighborhoodName === 'string' &&
+      rawGeoCtx.neighborhoodName.trim() &&
+      Array.isArray(rawGeoCtx.candidates)
+    ) {
+      const hydratedClientCandidates = [];
+      for (const entry of rawGeoCtx.candidates.slice(0, 15)) {
+        if (!entry || typeof entry !== 'object') continue;
+        const id = typeof entry.id === 'string' ? entry.id.trim().toUpperCase() : '';
+        const rest = getRestaurantById(id);
+        if (!rest) continue;
+        const dist = Number(entry.distanceKm);
+        hydratedClientCandidates.push({
+          ...rest,
+          ...(Number.isFinite(dist) && dist >= 0 ? { distanceKm: Number(dist.toFixed(2)) } : {}),
+        });
+      }
+
+      if (hydratedClientCandidates.length >= 3) {
+        const safeName = rawGeoCtx.neighborhoodName.trim().slice(0, 60);
+        const safeFrom =
+          typeof rawGeoCtx.fromLabel === 'string' && rawGeoCtx.fromLabel.trim()
+            ? rawGeoCtx.fromLabel.trim().slice(0, 70)
+            : `de ${safeName}`;
+        const safeIn =
+          typeof rawGeoCtx.inLabel === 'string' && rawGeoCtx.inLabel.trim()
+            ? rawGeoCtx.inLabel.trim().slice(0, 70)
+            : `Em ${safeName}`;
+        const safeZona =
+          typeof rawGeoCtx.zona === 'string' && rawGeoCtx.zona.trim()
+            ? rawGeoCtx.zona.trim()
+            : hydratedClientCandidates[0].zona;
+
+        candidates15 = hydratedClientCandidates;
+        detectedLocation = {
+          kind: 'place',
+          key: `active-${rawGeoCtx.source}`,
+          name: safeName,
+          fromLabel: safeFrom,
+          inLabel: safeIn,
+          headerLabel:
+            rawGeoCtx.source === 'gps'
+              ? `3 lugares pertinho de você (${safeName})`
+              : `3 lugares pertinho ${safeFrom}`,
+          // LGPD: never store or forward user GPS coordinates on server; use 0 placeholder only for type safety
+          lat: 0,
+          lng: 0,
+          zona: safeZona,
+          source: rawGeoCtx.source,
+        };
+      }
+    }
 
     const ai = getGeminiClient();
     if (!ai) {
@@ -128,7 +190,11 @@ async function startServer() {
       }));
 
       const geoContextLine = detectedLocation
-        ? `Bairro/região buscado pelo cliente: "${detectedLocation.name}" (${detectedLocation.zona}). Todos os candidatos já passaram por filtro geográfico de proximidade com distância real em km (campo distanceKm).`
+        ? detectedLocation.source === 'gps'
+          ? `Localização aproximada do cliente (via GPS no aparelho): pertinho de "${detectedLocation.name}" (${detectedLocation.zona}). Todos os candidatos já passaram por filtro geográfico de proximidade com distância aproximada em km (campo distanceKm).`
+          : detectedLocation.source === 'manual'
+            ? `Bairro ativo selecionado pelo cliente: "${detectedLocation.name}" (${detectedLocation.zona}). Todos os candidatos já passaram por filtro geográfico de proximidade com distância aproximada em km (campo distanceKm).`
+            : `Bairro/região buscado pelo cliente: "${detectedLocation.name}" (${detectedLocation.zona}). Todos os candidatos já passaram por filtro geográfico de proximidade com distância real em km (campo distanceKm).`
         : 'Bairro/região buscado pelo cliente: Não especificado.';
 
       const mealContextLine =
@@ -156,7 +222,7 @@ Regras estritas para "results":
 1. Escolha EXATAMENTE 3 restaurantes distintos ranqueados do mais aderente ao menos aderente (de preferência de conceitos culinários diferentes quando fizer sentido, para dar boas opções).
 2. Nunca invente IDs ou restaurantes fora da lista de candidatos.
 3. Considere proximidade (distanceKm), bairro, turno da refeição, clima, orçamento por pessoa (mediaPrecoPorPessoa) e restrições alimentares.
-4. "motivoMatch": 1 frase curta, simpática e natural em português do dia a dia (sem jargões técnicos), 100% coerente com o turno desejado. Quando o restaurante ficar num bairro vizinho ao bairroBuscado, mencione a proximidade naturalmente (ex: "Fica no Itaim Bibi, a só 1,4 km da Vila Olímpia, com almoço rápido que cabe no bolso.").
+4. "motivoMatch": 1 frase curta, simpática e natural em português do dia a dia (sem jargões técnicos), 100% coerente com o turno desejado. Quando houver distanceKm, mencione a proximidade naturalmente (ex: "Fica em Pinheiros, a só 650 m de você..." ou "Fica no Itaim Bibi, a só 1,4 km da Vila Olímpia...").
 5. "destaqueVibe": rótulo curto (2 a 4 palavras, sem emojis).
 
 Regras estritas para "extractedCompanions":

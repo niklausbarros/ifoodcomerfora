@@ -10,13 +10,24 @@ import {
   RESTAURANTS,
 } from '../data/mockData.ts';
 import {
+  activeLocationToSearchLocation,
   detectLocationInQuery,
   extractGuestCountFromQuery,
+  filterSpGeoLocations,
+  findNearestSpNeighborhood,
   formatDistanceBadge,
+  formatExactDistanceShort,
   getGeoAnchorForCatalogRegion,
+  getNearbyRestaurants,
+  getSpGeoLocationByKey,
   haversineDistanceKm,
+  POPULAR_NEIGHBORHOOD_CHIPS,
   SP_GEO_LOCATIONS,
 } from '../data/spGeo.ts';
+import {
+  DEFAULT_JOURNEY_STATE,
+  sanitizeJourneyStateForStorage,
+} from './storage.ts';
 import {
   getItemRestrictionViolations,
   isItemCompatibleWithRestrictions,
@@ -1128,5 +1139,143 @@ test('Firebase RTDB REST sync serialization: clean URL, non-colliding concurrent
   assert.equal(fullTableCoupon.discountPercent, 15);
   assert.equal(fullTableCoupon.maxCap, 55);
 });
+
+test('GPS & Active Location: nearest neighborhood + 45km SP check, live filter, 3-level search priority, nearby 4-card showcase, and LGPD storage sanitization', () => {
+  // 1. Nearest neighborhood inside Grande SP (Pinheiros coords)
+  const pinheirosLookup = findNearestSpNeighborhood(-23.5669, -46.6931);
+  assert.equal(pinheirosLookup.isWithinGrandeSp, true);
+  assert.equal(pinheirosLookup.location.key, 'pinheiros');
+  assert.ok(pinheirosLookup.distanceToSpCenterKm <= 45);
+
+  // 2. Coordinates outside Grande SP (Rio de Janeiro) -> gracefully rejected (> 45km)
+  const rioLookup = findNearestSpNeighborhood(-22.9068, -43.1729);
+  assert.equal(rioLookup.isWithinGrandeSp, false);
+  assert.ok(rioLookup.distanceToSpCenterKm > 300);
+
+  // 3. Accent-insensitive neighborhood filter + popular chips exist in dictionary
+  const filteredOlimpia = filterSpGeoLocations('olimpia');
+  assert.ok(filteredOlimpia.some((l) => l.key === 'vila-olimpia'));
+  const filteredOsasco = filterSpGeoLocations('osasco');
+  assert.ok(filteredOsasco.some((l) => l.key === 'centro-osasco'));
+  assert.equal(POPULAR_NEIGHBORHOOD_CHIPS.length, 8);
+  for (const chip of POPULAR_NEIGHBORHOOD_CHIPS) {
+    assert.ok(getSpGeoLocationByKey(chip.key), `Missing SP_GEO_LOCATIONS entry for chip ${chip.key}`);
+  }
+
+  // 4. Distance formatting for GPS vs manual vs query
+  assert.equal(formatExactDistanceShort(0.42), '420 m');
+  assert.equal(formatExactDistanceShort(0.65), '650 m');
+  assert.equal(formatExactDistanceShort(1.43), '1,4 km');
+
+  const belaVistaLoc = getSpGeoLocationByKey('bela-vista')!;
+  const activeBelaVistaManual = {
+    mode: 'manual' as const,
+    lat: belaVistaLoc.lat,
+    lng: belaVistaLoc.lng,
+    label: belaVistaLoc.name,
+    locationKey: belaVistaLoc.key,
+    fromLabel: belaVistaLoc.fromLabel,
+    inLabel: belaVistaLoc.inLabel,
+    zona: belaVistaLoc.zona,
+  };
+  const activePinheirosGps = {
+    mode: 'gps' as const,
+    lat: -23.5667,
+    lng: -46.6929,
+    label: pinheirosLookup.location.name,
+    locationKey: pinheirosLookup.location.key,
+    fromLabel: pinheirosLookup.location.fromLabel,
+    inLabel: pinheirosLookup.location.inLabel,
+    zona: pinheirosLookup.location.zona,
+  };
+
+  assert.equal(
+    formatDistanceBadge(0.65, activeLocationToSearchLocation(activePinheirosGps)),
+    '650 m de você'
+  );
+  assert.equal(
+    formatDistanceBadge(1.4, activeLocationToSearchLocation(activeBelaVistaManual)),
+    '1,4 km da Bela Vista'
+  );
+
+  // 5. Priority 1 (Explicit neighborhood in query) overrides activeLocation
+  const priority1 = preFilterRestaurantsWithGeo(
+    'almoço na Faria Lima',
+    [],
+    RESTAURANTS,
+    15,
+    activeBelaVistaManual
+  );
+  assert.equal(priority1.detectedLocation?.key, 'faria-lima');
+  assert.equal(priority1.detectedLocation?.source, 'query');
+  assert.ok(
+    priority1.candidates.slice(0, 5).some((r) => r.neighborhood === 'Faria Lima'),
+    'Explicit Faria Lima query must override active Bela Vista location'
+  );
+
+  // 6. Priority 2 (Active GPS/manual location) applies when query cites no neighborhood
+  const priority2 = preFilterRestaurantsWithGeo(
+    'comida japonesa sem lactose',
+    ['Sem lactose'],
+    RESTAURANTS,
+    15,
+    activePinheirosGps
+  );
+  assert.equal(priority2.detectedLocation?.key, 'pinheiros');
+  assert.equal(priority2.detectedLocation?.source, 'gps');
+  for (const c of priority2.candidates) {
+    assert.ok(typeof c.distanceKm === 'number' && c.distanceKm <= 6.0);
+  }
+  const gpsTop3 = fallbackVibeSearch(
+    'comida japonesa sem lactose',
+    ['Sem lactose'],
+    priority2.candidates,
+    priority2.detectedLocation
+  );
+  assert.equal(gpsTop3.length, 3);
+  assert.ok(
+    gpsTop3[0].motivoMatch.includes('de você'),
+    `Expected GPS motivoMatch to reference distance from user, got: ${gpsTop3[0].motivoMatch}`
+  );
+
+  // 7. Priority 3 (Neither query neighborhood nor activeLocation) searches entire catalog
+  const priority3 = preFilterRestaurantsWithGeo(
+    'jantar romântico barato',
+    [],
+    RESTAURANTS,
+    15,
+    null
+  );
+  assert.equal(priority3.detectedLocation, null);
+  assert.equal(priority3.candidates.length, 15);
+
+  // 8. "Pertinho de [Bairro] agora" returns 4 closest distinct-concept restaurants & updates by coords
+  const nearPaulista = getNearbyRestaurants(
+    RESTAURANTS,
+    getSpGeoLocationByKey('paulista')!.lat,
+    getSpGeoLocationByKey('paulista')!.lng,
+    4
+  );
+  const nearOsasco = getNearbyRestaurants(
+    RESTAURANTS,
+    getSpGeoLocationByKey('centro-osasco')!.lat,
+    getSpGeoLocationByKey('centro-osasco')!.lng,
+    4
+  );
+  assert.equal(nearPaulista.length, 4);
+  assert.equal(nearOsasco.length, 4);
+  assert.equal(new Set(nearPaulista.map((r) => r.concept)).size, 4);
+  assert.ok(nearPaulista.every((r) => r.neighborhood === 'Paulista' && r.distanceKm < 0.5));
+  assert.ok(nearOsasco.every((r) => r.neighborhood === 'Centro (Osasco)' && r.distanceKm < 0.5));
+
+  // 9. LGPD storage sanitization strips GPS detectedLocation so exact GPS lat/lng NEVER persist
+  const gpsState = {
+    ...DEFAULT_JOURNEY_STATE,
+    detectedLocation: activeLocationToSearchLocation(activePinheirosGps),
+  };
+  const sanitized = sanitizeJourneyStateForStorage(gpsState);
+  assert.equal(sanitized.detectedLocation, null);
+});
+
 
 

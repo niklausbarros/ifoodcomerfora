@@ -1,6 +1,7 @@
 import { getMenuByRestaurantId, getRestaurantById, RESTAURANTS } from '../data/mockData.ts';
 import type { DetectedSearchLocation } from '../data/spGeo.ts';
 import type {
+  ActiveUserLocation,
   AiSource,
   CrmCampaign,
   DietaryRestriction,
@@ -25,7 +26,8 @@ import {
 
 export async function requestVibeSearch(
   query: string,
-  restrictions: DietaryRestriction[]
+  restrictions: DietaryRestriction[],
+  activeLocation?: ActiveUserLocation | null
 ): Promise<{
   results: VibeMatchResult[];
   detectedLocation: DetectedSearchLocation | null;
@@ -40,13 +42,43 @@ export async function requestVibeSearch(
     extractedGuests,
     extractedCompanions: fallbackCompanions,
     detectedMealIntent,
-  } = preFilterRestaurantsWithGeo(query, restrictions, RESTAURANTS, 15);
+  } = preFilterRestaurantsWithGeo(
+    query,
+    restrictions,
+    RESTAURANTS,
+    15,
+    activeLocation
+  );
+
+  // LGPD: NEVER transmit raw user GPS lat/lng to the backend or Gemini prompt.
+  // Send only the nearest neighborhood name, zone, and approximate candidate distanceKm.
+  const clientGeoContext =
+    detectedLocation &&
+    (detectedLocation.source === 'gps' || detectedLocation.source === 'manual')
+      ? {
+          source: detectedLocation.source,
+          neighborhoodName: detectedLocation.name,
+          fromLabel: detectedLocation.fromLabel,
+          inLabel: detectedLocation.inLabel,
+          zona: detectedLocation.zona,
+          candidates: candidates15.map((c) => ({
+            id: c.id,
+            ...(typeof c.distanceKm === 'number'
+              ? { distanceKm: Number(c.distanceKm.toFixed(2)) }
+              : {}),
+          })),
+        }
+      : undefined;
 
   try {
     const response = await fetch('/api/vibe-search', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ query, restrictions }),
+      body: JSON.stringify({
+        query,
+        restrictions,
+        ...(clientGeoContext ? { clientGeoContext } : {}),
+      }),
     });
 
     if (!response.ok) {
@@ -62,8 +94,13 @@ export async function requestVibeSearch(
       source?: AiSource;
     };
 
+    // Preserve local Priority-2 GPS/manual metadata (which stays in memory only)
     const resolvedLocation =
-      data.detectedLocation !== undefined ? data.detectedLocation : detectedLocation;
+      detectedLocation?.source === 'gps' || detectedLocation?.source === 'manual'
+        ? detectedLocation
+        : data.detectedLocation !== undefined
+          ? data.detectedLocation
+          : detectedLocation;
     const resolvedCompanions = Array.isArray(data.extractedCompanions)
       ? sanitizeExtractedCompanions(data.extractedCompanions)
       : fallbackCompanions;

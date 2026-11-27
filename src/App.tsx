@@ -12,7 +12,9 @@ import {
   requestSommelierPairing,
   requestVibeSearch,
 } from './services/aiClient.ts';
+import { getSpGeoLocationByKey } from './data/spGeo.ts';
 import type {
+  ActiveUserLocation,
   CircadianMode,
   CloudSyncStatus,
   DietaryRestriction,
@@ -99,6 +101,23 @@ export default function App() {
   );
   const [inviteErrorToast, setInviteErrorToast] = useState<string | null>(null);
   const [cloudSyncStatus, setCloudSyncStatus] = useState<CloudSyncStatus>('local');
+  // In-memory ONLY active user location (LGPD: GPS coordinates NEVER touch localStorage or Firebase)
+  const [activeLocation, setActiveLocation] = useState<ActiveUserLocation | null>(
+    () => {
+      const paulista = getSpGeoLocationByKey('paulista');
+      if (!paulista) return null;
+      return {
+        mode: 'manual',
+        lat: paulista.lat,
+        lng: paulista.lng,
+        label: paulista.name,
+        locationKey: paulista.key,
+        fromLabel: paulista.fromLabel,
+        inLabel: paulista.inLabel,
+        zona: paulista.zona,
+      };
+    }
+  );
 
   const lastSommelierKeyRef = useRef<string>('');
   const processedDeepLinkRef = useRef(false);
@@ -603,7 +622,11 @@ export default function App() {
           extractedCompanions,
           detectedMealIntent,
           source,
-        } = await requestVibeSearch(effectiveQuery, journey.restrictions);
+        } = await requestVibeSearch(
+          effectiveQuery,
+          journey.restrictions,
+          activeLocation
+        );
         setJourney((prev) => ({
           ...prev,
           searchQuery: effectiveQuery,
@@ -618,7 +641,7 @@ export default function App() {
         setIsSearching(false);
       }
     },
-    [journey.searchQuery, journey.restrictions]
+    [journey.searchQuery, journey.restrictions, activeLocation]
   );
 
   const handleConfirmReservation = useCallback(
@@ -1342,6 +1365,8 @@ export default function App() {
               {journey.activeAct === 1 && (
                 <Act1Discovery
                   mode={circadianMode}
+                  activeLocation={activeLocation}
+                  onChangeActiveLocation={setActiveLocation}
                   searchQuery={journey.searchQuery}
                   onSearchQueryChange={(q) =>
                     setJourney((prev) => ({ ...prev, searchQuery: q }))

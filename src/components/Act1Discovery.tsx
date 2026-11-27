@@ -1,4 +1,4 @@
-import { useState, useRef, useEffect, type FormEvent } from 'react';
+import { useState, useRef, useEffect, useMemo, type FormEvent } from 'react';
 import {
   Search,
   MapPin,
@@ -11,6 +11,10 @@ import {
   Gift,
   Armchair,
   MessageSquareText,
+  ChevronDown,
+  LocateFixed,
+  CheckCircle2,
+  X,
 } from 'lucide-react';
 import {
   DIETARY_RESTRICTIONS,
@@ -21,9 +25,12 @@ import {
 } from '../data/mockData.ts';
 import {
   formatDistanceBadge,
+  formatExactDistanceShort,
+  getNearbyRestaurants,
   type DetectedSearchLocation,
 } from '../data/spGeo.ts';
 import type {
+  ActiveUserLocation,
   CircadianMode,
   DietaryRestriction,
   ExtractedCompanion,
@@ -34,6 +41,7 @@ import type {
   VibeMatchResult,
 } from '../types/journey.ts';
 import { detectMealIntent } from '../utils/mealIntent.ts';
+import { LocationSelectorModal } from './LocationSelectorModal.tsx';
 import {
   ReservationModal,
   type ReservationDraftResult,
@@ -42,6 +50,8 @@ import { TableInvitePanel } from './TableInvitePanel.tsx';
 
 interface Act1DiscoveryProps {
   mode: CircadianMode;
+  activeLocation: ActiveUserLocation | null;
+  onChangeActiveLocation: (location: ActiveUserLocation | null) => void;
   searchQuery: string;
   onSearchQueryChange: (q: string) => void;
   restrictions: DietaryRestriction[];
@@ -74,6 +84,8 @@ interface Act1DiscoveryProps {
 
 export function Act1Discovery({
   mode,
+  activeLocation,
+  onChangeActiveLocation,
   searchQuery,
   onSearchQueryChange,
   restrictions,
@@ -99,9 +111,21 @@ export function Act1Discovery({
 }: Act1DiscoveryProps) {
   const [selectedRestaurant, setSelectedRestaurant] =
     useState<Restaurant | null>(null);
+  const [locationModalOpen, setLocationModalOpen] = useState(false);
+  const [locationFeedback, setLocationFeedback] = useState<string | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const resultsRef = useRef<HTMLDivElement>(null);
   const wasSearchingRef = useRef(false);
+
+  const nearbyRestaurants = useMemo(() => {
+    if (!activeLocation) return [];
+    return getNearbyRestaurants(
+      RESTAURANTS,
+      activeLocation.lat,
+      activeLocation.lng,
+      4
+    );
+  }, [activeLocation]);
 
   useEffect(() => {
     if (wasSearchingRef.current && !isSearching && vibeResults.length > 0) {
@@ -110,9 +134,23 @@ export function Act1Discovery({
     wasSearchingRef.current = isSearching;
   }, [isSearching, vibeResults.length]);
 
+  useEffect(() => {
+    if (!locationFeedback) return;
+    const timer = setTimeout(() => setLocationFeedback(null), 6000);
+    return () => clearTimeout(timer);
+  }, [locationFeedback]);
+
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
     onRunVibeSearch();
+  };
+
+  const handleSelectLocationFromModal = (
+    nextLocation: ActiveUserLocation | null,
+    feedbackMessage?: string
+  ) => {
+    onChangeActiveLocation(nextLocation);
+    setLocationFeedback(feedbackMessage ?? null);
   };
 
   // Confirmation Screen once reservation is active
@@ -273,7 +311,70 @@ export function Act1Discovery({
   }
 
   return (
-    <section aria-label="Descobrir lugares" className="p-4 pb-8 space-y-5">
+    <section aria-label="Descobrir lugares" className="p-4 pt-3 pb-8 space-y-5">
+      {/* iFood-Style Active Location Bar (GPS / Manual Neighborhood) */}
+      <div className="space-y-2">
+        <button
+          type="button"
+          onClick={() => setLocationModalOpen(true)}
+          data-testid="active-location-bar"
+          aria-label="Escolher bairro ou ativar localização GPS"
+          className="w-full min-h-[44px] px-3.5 py-2 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#EA1D2C]/60 transition-colors flex items-center justify-between gap-2 text-left cursor-pointer focus-visible:outline-2 focus-visible:outline-[#EA1D2C]"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <MapPin
+              className="w-4 h-4 text-[#EA1D2C] shrink-0"
+              aria-hidden="true"
+            />
+            <span
+              data-testid="active-location-label"
+              className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] truncate"
+            >
+              {activeLocation
+                ? activeLocation.mode === 'gps'
+                  ? `Perto de ${activeLocation.label} • GPS`
+                  : activeLocation.label
+                : 'Escolher bairro ou usar GPS'}
+            </span>
+            <ChevronDown
+              className="w-3.5 h-3.5 text-[#6B7280] dark:text-[#A1A1AA] shrink-0"
+              aria-hidden="true"
+            />
+          </span>
+
+          {activeLocation?.mode === 'manual' && (
+            <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#EA1D2C] whitespace-nowrap shrink-0">
+              <LocateFixed className="w-3 h-3 shrink-0" aria-hidden="true" />
+              <span>Usar GPS</span>
+            </span>
+          )}
+        </button>
+
+        {locationFeedback && (
+          <div
+            role="status"
+            data-testid="location-feedback-banner"
+            className="px-3 py-2 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-900/60 flex items-center justify-between gap-2 text-xs text-emerald-800 dark:text-emerald-200"
+          >
+            <span className="flex items-center gap-1.5 min-w-0">
+              <CheckCircle2
+                className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
+                aria-hidden="true"
+              />
+              <span className="truncate font-medium">{locationFeedback}</span>
+            </span>
+            <button
+              type="button"
+              onClick={() => setLocationFeedback(null)}
+              aria-label="Fechar aviso de localização"
+              className="p-0.5 rounded hover:bg-emerald-200/50 dark:hover:bg-emerald-900/50 cursor-pointer shrink-0"
+            >
+              <X className="w-3.5 h-3.5" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+      </div>
+
       {/* Warm Circadian Heading */}
       <div className="space-y-1.5">
         <h1 className="font-display text-2xl font-bold tracking-tight text-[#1A1A1A] dark:text-[#F4F4F5] text-balance leading-tight">
@@ -394,6 +495,103 @@ export function Act1Discovery({
           ))}
         </div>
       </div>
+
+      {/* Quick Horizontal Showcase: "Pertinho de [Bairro] agora" (visible before search when activeLocation is set) */}
+      {!isSearching &&
+        vibeResults.length === 0 &&
+        activeLocation &&
+        nearbyRestaurants.length > 0 && (
+          <div
+            data-testid="nearby-showcase-section"
+            className="space-y-2.5 pt-1"
+          >
+            <div className="flex items-baseline justify-between gap-2">
+              <h2
+                data-testid="nearby-showcase-heading"
+                className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate"
+              >
+                Pertinho {activeLocation.fromLabel} agora
+              </h2>
+              <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] whitespace-nowrap shrink-0">
+                {activeLocation.mode === 'gps' ? 'Distância real GPS' : 'Mais próximos'}
+              </span>
+            </div>
+
+            <div
+              data-testid="nearby-showcase-rail"
+              className="flex gap-3 overflow-x-auto pb-2 snap-x snap-mandatory -mx-4 px-4"
+            >
+              {nearbyRestaurants.map((rest) => {
+                const distShort = formatExactDistanceShort(rest.distanceKm);
+                return (
+                  <button
+                    key={rest.id}
+                    type="button"
+                    onClick={() => setSelectedRestaurant(rest)}
+                    data-testid={`nearby-card-${rest.id}`}
+                    aria-label={`Reservar mesa no ${rest.name}, a ${distShort}`}
+                    className="group w-[204px] shrink-0 snap-start text-left rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] overflow-hidden hover:border-[#EA1D2C]/60 transition-all cursor-pointer flex flex-col focus-visible:outline-2 focus-visible:outline-[#EA1D2C]"
+                  >
+                    <div className="relative h-28 w-full bg-[#27272A] overflow-hidden">
+                      {!failedImages[rest.id] ? (
+                        <img
+                          src={rest.imageUrl}
+                          alt={`${rest.name} — ${rest.cuisine}`}
+                          referrerPolicy="no-referrer"
+                          onError={() =>
+                            setFailedImages((prev) => ({
+                              ...prev,
+                              [rest.id]: true,
+                            }))
+                          }
+                          className="w-full h-full object-cover group-hover:scale-[1.03] transition-transform duration-300"
+                        />
+                      ) : (
+                        <div
+                          className={`w-full h-full bg-gradient-to-br ${rest.accentTone} flex items-center justify-center`}
+                        >
+                          <Utensils className="w-6 h-6 text-white/60" />
+                        </div>
+                      )}
+                      <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/20 to-transparent" />
+
+                      <div className="absolute top-2 left-2 right-2 flex items-center justify-between gap-1.5 text-[11px] font-semibold text-white">
+                        <span
+                          data-testid={`nearby-distance-${rest.id}`}
+                          className="inline-flex items-center gap-1 bg-black/65 backdrop-blur-xs px-2 py-0.5 rounded-md tabular-nums whitespace-nowrap"
+                        >
+                          <MapPin className="w-2.5 h-2.5 text-[#EA1D2C]" aria-hidden="true" />
+                          <span>{distShort}</span>
+                        </span>
+                        <span className="bg-black/65 backdrop-blur-xs px-2 py-0.5 rounded-md tabular-nums whitespace-nowrap">
+                          ~R$ {Math.round(rest.avgTicket)}/pessoa
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="p-3 flex-1 flex flex-col justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] leading-snug line-clamp-1 group-hover:text-[#EA1D2C] transition-colors">
+                          {rest.name}
+                        </h3>
+                        <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] truncate">
+                          {rest.cuisine} · {rest.neighborhood}
+                        </p>
+                      </div>
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#EA1D2C]">
+                        <span>Reservar mesa</span>
+                        <ArrowRight
+                          className="w-3.5 h-3.5 group-hover:translate-x-0.5 transition-transform"
+                          aria-hidden="true"
+                        />
+                      </span>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
       {/* Skeleton Loader during 2-Stage Search */}
       {isSearching && (
@@ -571,6 +769,15 @@ export function Act1Discovery({
             })}
           </div>
         </div>
+      )}
+
+      {/* Location Selector Bottom Sheet ("Onde você está agora?") */}
+      {locationModalOpen && (
+        <LocationSelectorModal
+          activeLocation={activeLocation}
+          onSelectLocation={handleSelectLocationFromModal}
+          onClose={() => setLocationModalOpen(false)}
+        />
       )}
 
       {/* Native 3-Step Reservation Bottom Sheet */}
