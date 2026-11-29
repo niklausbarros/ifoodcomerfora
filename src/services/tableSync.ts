@@ -49,6 +49,7 @@ export interface CloudGuestRecord {
   id: string;
   name: string;
   isHost: boolean;
+  isBirthdayPerson?: boolean;
   restrictions: DietaryRestriction[];
   claimedBySessionId?: string;
   claimedAt?: string;
@@ -82,6 +83,7 @@ export interface CloudTablePayload {
   bookingBenefit: BookingBenefit;
   isBirthdayReservation?: boolean;
   birthdayMaxCap?: number;
+  birthdayHostName?: string;
   guestsMap: Record<string, CloudGuestRecord>;
   itemsMap: Record<string, CloudOrderItemRecord>;
   reviewsMap?: Record<string, TableReview>;
@@ -143,6 +145,7 @@ export function toCloudGuestRecord(
     id: guest.id,
     name: guest.name,
     isHost: Boolean(guest.isHost),
+    ...(guest.isBirthdayPerson ? { isBirthdayPerson: true } : {}),
     restrictions: Array.isArray(guest.restrictions) ? [...guest.restrictions] : [],
     ...(claimedBySessionId ? { claimedBySessionId } : {}),
     ...(claimedAt ? { claimedAt } : {}),
@@ -219,6 +222,9 @@ export function buildCloudTablePayload(
       ? {
           isBirthdayReservation: true,
           birthdayMaxCap: reservation.birthdayMaxCap ?? 120,
+          ...(reservation.birthdayHostName?.trim()
+            ? { birthdayHostName: reservation.birthdayHostName.trim() }
+            : {}),
         }
       : {}),
     guestsMap,
@@ -280,11 +286,13 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
       typeof g.claimedAt === 'string' && g.claimedAt.trim()
         ? g.claimedAt.trim()
         : undefined;
+    const isBirthdayPerson = Boolean(g.isBirthdayPerson);
     parsedGuestEntries.push({
       guest: {
         id,
         name: isHost ? name || 'Você' : name,
         isHost,
+        ...(isBirthdayPerson ? { isBirthdayPerson: true } : {}),
         restrictions: sanitizeRestrictions(g.restrictions),
         ...(claimedBySessionId ? { claimedBySessionId } : {}),
         ...(claimedAt ? { claimedAt } : {}),
@@ -403,6 +411,20 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     typeof obj.birthdayMaxCap === 'number' && obj.birthdayMaxCap > 0
       ? obj.birthdayMaxCap
       : restaurant.birthdayMaxCap ?? 120;
+  const hostEntry = guests.find((g) => g.isHost) ?? guests[0];
+  const birthdayHostName =
+    typeof obj.birthdayHostName === 'string' && obj.birthdayHostName.trim()
+      ? obj.birthdayHostName.trim()
+      : isBirthdayReservation &&
+          hostEntry &&
+          hostEntry.name.trim() &&
+          hostEntry.name.trim().toLowerCase() !== 'você'
+        ? hostEntry.name.trim()
+        : undefined;
+
+  if (isBirthdayReservation && hostEntry) {
+    hostEntry.isBirthdayPerson = true;
+  }
 
   const reservation: Reservation = {
     code,
@@ -427,7 +449,11 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     restrictions: [...hostRestrictions],
     tableGuests: guests,
     ...(isBirthdayReservation
-      ? { isBirthdayReservation: true, birthdayMaxCap }
+      ? {
+          isBirthdayReservation: true,
+          birthdayMaxCap,
+          ...(birthdayHostName ? { birthdayHostName } : {}),
+        }
       : {}),
     createdAt: new Date().toISOString(),
   };
@@ -521,7 +547,11 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     const scope: TablePaymentScope =
       pay.scope === 'full' ? 'full' : 'individual';
     const method: TablePaymentMethod =
-      pay.method === 'credit_card' ? 'credit_card' : 'pix';
+      pay.method === 'birthday_courtesy'
+        ? 'birthday_courtesy'
+        : pay.method === 'credit_card'
+          ? 'credit_card'
+          : 'pix';
     const amount = Math.max(0, Number(pay.amount) || 0);
     const cardLabel =
       typeof pay.cardLabel === 'string' && pay.cardLabel.trim()
@@ -622,7 +652,7 @@ export function computeTableSyncSignature(
   const gSig = guests
     .map(
       (g) =>
-        `${g.id}:${g.name}:${g.isHost ? '1' : '0'}:${g.claimedBySessionId ?? ''}:${[...g.restrictions].sort().join(',')}`
+        `${g.id}:${g.name}:${g.isHost ? '1' : '0'}:${g.isBirthdayPerson ? 'B' : ''}:${g.claimedBySessionId ?? ''}:${[...g.restrictions].sort().join(',')}`
     )
     .join('|');
   const iSig = [...orderItems]

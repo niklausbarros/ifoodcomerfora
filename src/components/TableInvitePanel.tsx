@@ -230,8 +230,17 @@ export function TableInvitePanel({
                   </div>
                 ) : (
                   <div className="flex-1 min-w-0">
-                    <p className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
-                      {displayLabel}
+                    <p className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5 flex-wrap">
+                      <span className="truncate">{displayLabel}</span>
+                      {reservation.isBirthdayReservation &&
+                        (guest.isBirthdayPerson || guest.isHost) && (
+                          <span
+                            data-testid="invite-panel-birthday-badge"
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 border border-amber-300/80 dark:border-amber-800/80 text-[10px] font-bold text-amber-900 dark:text-amber-200 whitespace-nowrap"
+                          >
+                            🎂 Aniversariante
+                          </span>
+                        )}
                     </p>
                     {guest.restrictions.length > 0 && (
                       <p className="text-[11px] text-emerald-700 dark:text-emerald-400 truncate">

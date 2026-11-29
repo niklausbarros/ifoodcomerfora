@@ -659,6 +659,9 @@ export default function App() {
                   ? {
                       isBirthdayReservation: true,
                       birthdayMaxCap: res.table!.reservation.birthdayMaxCap,
+                      ...(res.table!.reservation.birthdayHostName
+                        ? { birthdayHostName: res.table!.reservation.birthdayHostName }
+                        : {}),
                     }
                   : {}),
               },
@@ -925,6 +928,9 @@ export default function App() {
       );
       const nowIso = new Date().toISOString();
       const mySessionId = clientSessionIdRef.current;
+      const cleanBirthdayHostName = draft.isBirthdayReservation
+        ? draft.birthdayHostName?.trim() || ''
+        : '';
       const generatedGuests = buildInitialTableGuests(
         draft.guests,
         journey.restrictions,
@@ -933,6 +939,8 @@ export default function App() {
         g.isHost
           ? {
               ...g,
+              ...(cleanBirthdayHostName ? { name: cleanBirthdayHostName } : {}),
+              ...(draft.isBirthdayReservation ? { isBirthdayPerson: true } : {}),
               claimedBySessionId: mySessionId,
               claimedAt: nowIso,
             }
@@ -959,6 +967,9 @@ export default function App() {
               isBirthdayReservation: true,
               birthdayMaxCap:
                 draft.birthdayMaxCap ?? restaurant.birthdayMaxCap ?? 120,
+              ...(cleanBirthdayHostName
+                ? { birthdayHostName: cleanBirthdayHostName }
+                : {}),
             }
           : {}),
         createdAt: nowIso,

@@ -821,11 +821,20 @@ export function Act2InHall({
                     </span>
                     <span
                       data-testid="locked-session-name"
-                      className="block text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate"
+                      className="flex items-center gap-1.5 flex-wrap text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5]"
                     >
-                      {activeGuestDisplayName}
+                      <span className="truncate">{activeGuestDisplayName}</span>
+                      {reservation.isBirthdayReservation &&
+                        (activeGuest.isBirthdayPerson || activeGuest.isHost) && (
+                          <span
+                            data-testid="act2-birthday-host-badge"
+                            className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 border border-amber-300/80 dark:border-amber-800/80 text-[10px] font-bold text-amber-900 dark:text-amber-200 whitespace-nowrap"
+                          >
+                            🎂 Aniversariante
+                          </span>
+                        )}
                       {activeGuestSplit && activeGuestSplit.individualTotal > 0 && (
-                        <span className="ml-1 font-normal text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                        <span className="font-normal text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
                           · {formatBRL(activeGuestSplit.individualTotal)}
                         </span>
                       )}
@@ -878,6 +887,15 @@ export function Act2InHall({
                             )}
                           </span>
                           <span>{otherLabel}</span>
+                          {reservation.isBirthdayReservation &&
+                            (guest.isBirthdayPerson || guest.isHost) && (
+                              <span
+                                data-testid={`other-guest-birthday-badge-${guest.id}`}
+                                className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 text-[9px] font-bold text-amber-900 dark:text-amber-200"
+                              >
+                                🎂 Aniversariante
+                              </span>
+                            )}
                           {guestRow && guestRow.individualTotal > 0 && (
                             <span className="text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
                               · {formatBRL(guestRow.individualTotal)}

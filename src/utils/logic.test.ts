@@ -51,6 +51,7 @@ import {
   canModifyGuestInInviteModal,
   canSessionClaimGuest,
   computeTablePaymentStatus,
+  computeTableTransparencyAndBirthdayCheckout,
   DEFAULT_BIRTHDAY_MAX_CAP,
   detectBirthdayIntent,
   formatBirthdayDayMonthInput,
@@ -2422,6 +2423,233 @@ test('Real-time guest presence lock: per-tab session ID, occupied detection, exa
   const sigAfter = computeTableSyncSignature(guestsAfterClaim, []);
   assert.notEqual(sigBefore, sigAfter);
 });
+
+test('27. Anti-fraud Birthday Host checkout, real-time transparency panel, Firebase RTDB sync & BI analytics birthday_courtesy handling', () => {
+  const bdayRest = RESTAURANTS.find((r) => r.birthdayFreeFor8);
+  assert.ok(bdayRest, 'Catalog must include at least one birthdayFreeFor8 restaurant');
+
+  const guests8 = [
+    { id: 'host', name: 'Niklaus', isHost: true, isBirthdayPerson: true, restrictions: [] },
+    { id: 'guest-2', name: 'Emanuel', isHost: false, restrictions: [] },
+    { id: 'guest-3', name: 'Thiago', isHost: false, restrictions: [] },
+    { id: 'guest-4', name: 'Marina', isHost: false, restrictions: [] },
+    { id: 'guest-5', name: 'Lucas', isHost: false, restrictions: [] },
+    { id: 'guest-6', name: 'Sofia', isHost: false, restrictions: [] },
+    { id: 'guest-7', name: 'Rafael', isHost: false, restrictions: [] },
+    { id: 'guest-8', name: 'Camila', isHost: false, restrictions: [] },
+  ];
+
+  // Scenario A: Host spent R$ 95 (<= R$ 120 cap), each of 7 friends spent R$ 100
+  const itemsUnderCap = [
+    {
+      menuItemId: 1,
+      name: 'Prato do Aniversariante',
+      category: 'Destaque' as const,
+      price: 95,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Niklaus',
+      sharedWithTable: false,
+    },
+    ...guests8.slice(1).map((g, idx) => ({
+      menuItemId: 10 + idx,
+      name: `Prato ${g.name}`,
+      category: 'Prato' as const,
+      price: 100,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: g.id,
+      orderedByName: g.name,
+      sharedWithTable: false,
+    })),
+  ];
+
+  const splitUnder = calculateTableSplit(itemsUnderCap, guests8);
+  const bdayUnder = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: true,
+    restaurantBirthdayEligible: true,
+    birthdayMaxCap: 120,
+    tableGuests: guests8,
+    split: splitUnder,
+  });
+  assert.equal(bdayUnder.isGoalReached, true);
+  assert.equal(bdayUnder.discountAmount, 95);
+  assert.equal(bdayUnder.hostNetShare, 0);
+
+  // 1. Only 5 of 7 paying guests paid -> Host MUST remain locked waiting for Thiago & Camila!
+  const fivePayments = guests8.slice(1, 6).map((g, idx) => ({
+    id: `pay-${g.id}-individual`,
+    payerGuestId: g.id,
+    payerName: g.name,
+    scope: 'individual' as const,
+    method: (idx % 2 === 0 ? 'pix' : 'credit_card') as 'pix' | 'credit_card',
+    amount: 100,
+    paidAt: `2026-11-28T21:0${idx}:00.000Z`,
+  }));
+  const status5 = computeTablePaymentStatus(
+    fivePayments,
+    guests8,
+    splitUnder,
+    bdayUnder.netTableTotal
+  );
+  const trans5 = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: guests8,
+    split: splitUnder,
+    paymentStatus: status5,
+    birthdaySummary: bdayUnder,
+    activeGuestId: 'host',
+    isBirthdayReservation: true,
+    birthdayHostName: 'Niklaus',
+  });
+
+  assert.equal(trans5.payingGuestsCount, 7);
+  assert.equal(trans5.paidPayingGuestsCount, 5);
+  assert.equal(trans5.allPayingGuestsSettled, false);
+  assert.equal(trans5.birthdayCheckout.isCurrentUserBirthdayHost, true);
+  assert.equal(trans5.birthdayCheckout.allOtherGuestsPaid, false);
+  assert.equal(trans5.birthdayCheckout.otherGuestsPending.length, 2);
+  assert.deepEqual(
+    trans5.birthdayCheckout.otherGuestsPending.map((p) => p.name),
+    ['Rafael', 'Camila']
+  );
+  assert.equal(trans5.birthdayCheckout.courtesyAmount, 95);
+  assert.equal(trans5.birthdayCheckout.hostRemainingAfterCourtesy, 0);
+
+  // 2. All 7 paying guests paid -> Host unlocks celebratory 100% zeroed courtesy!
+  const all7Payments = guests8.slice(1).map((g, idx) => ({
+    id: `pay-${g.id}-individual`,
+    payerGuestId: g.id,
+    payerName: g.name,
+    scope: 'individual' as const,
+    method: 'pix' as const,
+    amount: 100,
+    paidAt: `2026-11-28T21:1${idx}:00.000Z`,
+  }));
+  const status7 = computeTablePaymentStatus(
+    all7Payments,
+    guests8,
+    splitUnder,
+    bdayUnder.netTableTotal
+  );
+  const trans7 = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: guests8,
+    split: splitUnder,
+    paymentStatus: status7,
+    birthdaySummary: bdayUnder,
+    activeGuestId: 'host',
+    isBirthdayReservation: true,
+    birthdayHostName: 'Niklaus',
+  });
+  assert.equal(trans7.paidPayingGuestsCount, 7);
+  assert.equal(trans7.allPayingGuestsSettled, true);
+  assert.equal(trans7.birthdayCheckout.allOtherGuestsPaid, true);
+  assert.equal(trans7.birthdayCheckout.otherGuestsPending.length, 0);
+  assert.equal(trans7.birthdayCheckout.hostRemainingAfterCourtesy, 0);
+
+  // Scenario B: Host spent R$ 174 (> R$ 120 cap) -> charges ONLY R$ 54 difference after all 7 pay!
+  const itemsOverCap = [
+    {
+      menuItemId: 1,
+      name: 'Prato Premium Aniversariante',
+      category: 'Destaque' as const,
+      price: 174,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Niklaus',
+      sharedWithTable: false,
+    },
+    ...itemsUnderCap.slice(1),
+  ];
+  const splitOver = calculateTableSplit(itemsOverCap, guests8);
+  const bdayOver = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: true,
+    restaurantBirthdayEligible: true,
+    birthdayMaxCap: 120,
+    tableGuests: guests8,
+    split: splitOver,
+  });
+  const status7Over = computeTablePaymentStatus(
+    all7Payments,
+    guests8,
+    splitOver,
+    bdayOver.netTableTotal
+  );
+  const transOver = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: guests8,
+    split: splitOver,
+    paymentStatus: status7Over,
+    birthdaySummary: bdayOver,
+    activeGuestId: 'host',
+    isBirthdayReservation: true,
+    birthdayHostName: 'Niklaus',
+  });
+  assert.equal(transOver.birthdayCheckout.allOtherGuestsPaid, true);
+  assert.equal(transOver.birthdayCheckout.courtesyAmount, 120);
+  assert.equal(transOver.birthdayCheckout.hostRemainingAfterCourtesy, 54);
+  assert.equal(transOver.pendingRows.length, 1);
+  assert.equal(transOver.pendingRows[0].amount, 54);
+  assert.equal(transOver.pendingRows[0].isCourtesyDifference, true);
+
+  // 3. Payment method label + Firebase RTDB round-trip for birthdayHostName, isBirthdayPerson & birthday_courtesy
+  assert.equal(getPaymentMethodLabel('birthday_courtesy'), 'Cortesia Aniversário');
+
+  const courtesyPayment = {
+    id: 'pay-host-individual',
+    payerGuestId: 'host',
+    payerName: 'Niklaus',
+    scope: 'individual' as const,
+    method: 'birthday_courtesy' as const,
+    amount: 0,
+    cardLabel: 'Cortesia Aniversário',
+    paidAt: '2026-11-28T21:20:00.000Z',
+  };
+  const bdayRes = {
+    code: 'IFD-8812',
+    restaurantId: bdayRest!.id,
+    restaurantName: bdayRest!.name,
+    neighborhood: bdayRest!.neighborhood,
+    cuisine: bdayRest!.cuisine,
+    dateIso: '2026-11-28',
+    dateLabel: '28/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 8,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: getBookingBenefitForRestaurant(bdayRest!, 'jantar'),
+    restrictions: [],
+    tableGuests: guests8,
+    isBirthdayReservation: true,
+    birthdayMaxCap: 120,
+    birthdayHostName: 'Niklaus',
+    createdAt: '2026-11-28T20:00:00.000Z',
+  };
+  const payload = buildCloudTablePayload(
+    bdayRes,
+    itemsUnderCap,
+    [],
+    [...all7Payments, courtesyPayment],
+    []
+  );
+  const parsed = parseCloudTablePayload(payload)!;
+  assert.equal(parsed.reservation.birthdayHostName, 'Niklaus');
+  assert.equal(parsed.guests[0].isBirthdayPerson, true);
+  const parsedCourtesy = parsed.tablePayments.find((p) => p.payerGuestId === 'host');
+  assert.equal(parsedCourtesy?.method, 'birthday_courtesy');
+  assert.equal(parsedCourtesy?.amount, 0);
+
+  // 4. BI analytics: birthday_courtesy (R$ 0) does NOT inflate GMV or credit card count, and sets birthdayCourtesyApplied
+  const bi = computeBiAnalytics([parsed], []);
+  assert.equal(bi.kpis.gmvTotal, 700);
+  const cardSlice = bi.paymentMix.byMethod.find((s) => s.key === 'credit_card');
+  const pixSlice = bi.paymentMix.byMethod.find((s) => s.key === 'pix');
+  assert.equal(cardSlice?.count, 0);
+  assert.equal(pixSlice?.count, 7);
+  assert.equal(bi.rows[0].birthdayCourtesyApplied, true);
+});
+
 
 
 

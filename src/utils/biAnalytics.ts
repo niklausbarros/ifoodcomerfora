@@ -1,6 +1,7 @@
 import type { ParsedLiveTable } from '../services/tableSync.ts';
 import type { VisitHistoryRecord } from '../types/journey.ts';
 import {
+  calculateBirthdayBenefitSummary,
   calculateCouponRule,
   calculateReturnEconomics,
   calculateTableSplit,
@@ -53,6 +54,7 @@ export interface BiDetailRow {
   paymentStatusLabel: string;
   paymentMethodLabel: string;
   paymentScopeLabel: string;
+  birthdayCourtesyApplied: boolean;
   evaluatorName: string;
   rating: number | null;
   isDetractor: boolean;
@@ -257,12 +259,28 @@ export function computeBiAnalytics(
     totalParticipants += guestsCount;
 
     const split = calculateTableSplit(table.tableItems, table.guests);
+    const birthdaySummary = calculateBirthdayBenefitSummary({
+      isBirthdayReservation: table.reservation.isBirthdayReservation,
+      restaurantBirthdayEligible: Boolean(table.restaurant.birthdayFreeFor8),
+      birthdayMaxCap:
+        table.reservation.birthdayMaxCap ?? table.restaurant.birthdayMaxCap,
+      tableGuests: table.guests,
+      split,
+    });
     const paymentStatus = computeTablePaymentStatus(
       table.tablePayments,
       table.guests,
-      split
+      split,
+      birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
     );
-    const itemsTotal = roundMoney(split.tableTotal);
+    const itemsTotal = roundMoney(
+      birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : split.tableTotal
+    );
+    const birthdayCourtesyApplied =
+      table.tablePayments.some((p) => p.method === 'birthday_courtesy') ||
+      (birthdaySummary.isGoalReached &&
+        birthdaySummary.discountAmount > 0 &&
+        paymentStatus.isFullySettled);
 
     // Sommelier & high-margin items from this table's comanda
     for (const item of table.tableItems) {
@@ -320,6 +338,10 @@ export function computeBiAnalytics(
       }
 
       for (const p of effectivePayments) {
+        if (p.method === 'birthday_courtesy') {
+          // Valid R$ 0,00 settlement — do not inflate GMV or credit card counts
+          continue;
+        }
         if (p.method === 'pix') {
           pixCount += 1;
           pixAmount += p.amount;
@@ -459,6 +481,7 @@ export function computeBiAnalytics(
           paymentStatusLabel,
           paymentMethodLabel,
           paymentScopeLabel,
+          birthdayCourtesyApplied,
           evaluatorName: rev.guestName,
           rating: rev.rating,
           isDetractor: rev.isDetractor || rev.rating <= 3,
@@ -485,6 +508,7 @@ export function computeBiAnalytics(
         paymentStatusLabel,
         paymentMethodLabel,
         paymentScopeLabel,
+        birthdayCourtesyApplied,
         evaluatorName: '—',
         rating: null,
         isDetractor: false,
@@ -606,6 +630,7 @@ export function computeBiAnalytics(
       paymentStatusLabel: visit.finalTicket > 0 ? 'Histórico finalizado' : 'Registrada',
       paymentMethodLabel: 'Histórico',
       paymentScopeLabel: 'Individual',
+      birthdayCourtesyApplied: false,
       evaluatorName: visit.guestName || 'Você',
       rating: visit.rating,
       isDetractor,

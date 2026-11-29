@@ -594,6 +594,7 @@ export interface TablePaymentStatusSummary {
 }
 
 export function getPaymentMethodLabel(method: TablePaymentMethod): string {
+  if (method === 'birthday_courtesy') return 'Cortesia Aniversário';
   return method === 'pix' ? 'Pix' : 'Cartão';
 }
 
@@ -664,6 +665,269 @@ export function computeTablePaymentStatus(
     isFullySettled,
     isPartiallyPaid,
     guestStatuses,
+  };
+}
+
+export interface TableTransparencyPaidRow {
+  id: string;
+  guestId: string;
+  name: string;
+  amount: number;
+  method: TablePaymentMethod;
+  methodLabel: string;
+  scope: TablePaymentRecord['scope'];
+  isBirthdayCourtesy: boolean;
+}
+
+export interface TableTransparencyPendingRow {
+  guestId: string;
+  name: string;
+  amount: number;
+  isBirthdayHost: boolean;
+  isCourtesyDifference?: boolean;
+}
+
+export interface BirthdayHostCheckoutSummary {
+  isBirthdayGoalReached: boolean;
+  isCurrentUserBirthdayHost: boolean;
+  hostGuestId: string;
+  hostName: string;
+  confirmedGuests: number;
+  targetGuests: number;
+  maxCap: number;
+  hostIndividualTotal: number;
+  courtesyAmount: number;
+  hostRemainingAfterCourtesy: number;
+  otherGuestsPending: TableTransparencyPendingRow[];
+  allOtherGuestsPaid: boolean;
+  hostSettled: boolean;
+  birthdayCourtesyConfirmed: boolean;
+}
+
+export interface TableTransparencySummary {
+  payingGuestsCount: number;
+  paidPayingGuestsCount: number;
+  allPayingGuestsSettled: boolean;
+  paidRows: TableTransparencyPaidRow[];
+  pendingRows: TableTransparencyPendingRow[];
+  birthdayCheckout: BirthdayHostCheckoutSummary;
+}
+
+/**
+ * Computes real-time payment transparency ("Já pagaram" vs "Faltam pagar") and
+ * the anti-fraud Birthday Host unlock state:
+ * - Birthday host courtesy (up to maxCap, e.g. R$ 120) ONLY unlocks when ALL other guests
+ *   have settled their individual shares (or a full-table payment occurred).
+ * - Host with consumption <= maxCap pays R$ 0 via 'birthday_courtesy'.
+ * - Host with consumption > maxCap pays ONLY the difference (hostIndividualTotal - maxCap).
+ */
+export function computeTableTransparencyAndBirthdayCheckout(params: {
+  tableGuests: TableGuest[];
+  split: TableSplitSummary;
+  paymentStatus: TablePaymentStatusSummary;
+  birthdaySummary: BirthdayBenefitSummary;
+  activeGuestId: string;
+  isBirthdayReservation?: boolean;
+  birthdayHostName?: string;
+}): TableTransparencySummary {
+  const {
+    tableGuests,
+    split,
+    paymentStatus,
+    birthdaySummary,
+    activeGuestId,
+    isBirthdayReservation,
+    birthdayHostName,
+  } = params;
+
+  const guests: TableGuest[] =
+    tableGuests.length > 0
+      ? tableGuests
+      : [{ id: 'host', name: 'Você', isHost: true, restrictions: [] }];
+
+  const hostIdxRaw = guests.findIndex((g) => g.isHost);
+  const hostIdx = hostIdxRaw >= 0 ? hostIdxRaw : 0;
+  const hostGuest = guests[hostIdx];
+  const activeGuest =
+    guests.find((g) => g.id === activeGuestId) ?? hostGuest;
+
+  const isBirthdayGoalReached = birthdaySummary.isGoalReached;
+  const isCurrentUserBirthdayHost = Boolean(
+    activeGuest.isHost &&
+      (activeGuest.isBirthdayPerson || isBirthdayReservation)
+  );
+
+  const hostName =
+    birthdayHostName?.trim() ||
+    (hostGuest.name.trim() && hostGuest.name.trim().toLowerCase() !== 'você'
+      ? hostGuest.name.trim()
+      : getGuestDisplayLabel(hostGuest, hostIdx));
+
+  const hostIndividualTotal = Number(
+    Math.max(0, birthdaySummary.hostGrossShare).toFixed(2)
+  );
+  const courtesyAmount = isBirthdayGoalReached
+    ? Number(Math.min(birthdaySummary.maxCap, hostIndividualTotal).toFixed(2))
+    : 0;
+  const hostRemainingAfterCourtesy = isBirthdayGoalReached
+    ? Number(Math.max(0, hostIndividualTotal - courtesyAmount).toFixed(2))
+    : hostIndividualTotal;
+
+  const fullPayment = paymentStatus.fullPayment;
+
+  // Non-host guests pending settlement
+  const nonHostGuests = guests
+    .map((guest, idx) => ({ guest, idx }))
+    .filter(({ guest }) => !guest.isHost);
+
+  const otherGuestsPending: TableTransparencyPendingRow[] = [];
+  if (!fullPayment) {
+    for (const { guest, idx } of nonHostGuests) {
+      const hasPaid = Boolean(paymentStatus.individualPaymentsByGuestId[guest.id]);
+      if (!hasPaid) {
+        const splitRow = split.byGuest.find((r) => r.guestId === guest.id);
+        otherGuestsPending.push({
+          guestId: guest.id,
+          name: getGuestDisplayLabel(guest, idx),
+          amount: Number(Math.max(0, splitRow?.totalShare ?? 0).toFixed(2)),
+          isBirthdayHost: false,
+        });
+      }
+    }
+  }
+
+  const allOtherGuestsPaid = otherGuestsPending.length === 0;
+  const hostIndividualPayment =
+    paymentStatus.individualPaymentsByGuestId[hostGuest.id] ?? null;
+  const hostSettled = Boolean(fullPayment || hostIndividualPayment);
+  const birthdayCourtesyConfirmed = Boolean(
+    hostIndividualPayment?.method === 'birthday_courtesy' ||
+      (isBirthdayGoalReached &&
+        hostSettled &&
+        courtesyAmount > 0)
+  );
+
+  // Build "✅ Já pagaram" rows
+  const paidRows: TableTransparencyPaidRow[] = [];
+  if (fullPayment) {
+    for (const [guestId, payment] of Object.entries(
+      paymentStatus.individualPaymentsByGuestId
+    )) {
+      if (guestId === fullPayment.payerGuestId) continue;
+      const gIdx = guests.findIndex((g) => g.id === guestId);
+      const guestRef = gIdx >= 0 ? guests[gIdx] : undefined;
+      paidRows.push({
+        id: payment.id,
+        guestId,
+        name: guestRef ? getGuestDisplayLabel(guestRef, gIdx) : payment.payerName,
+        amount: payment.amount,
+        method: payment.method,
+        methodLabel: getPaymentMethodLabel(payment.method),
+        scope: payment.scope,
+        isBirthdayCourtesy: payment.method === 'birthday_courtesy',
+      });
+    }
+    const fpIdx = guests.findIndex((g) => g.id === fullPayment.payerGuestId);
+    const fpGuest = fpIdx >= 0 ? guests[fpIdx] : undefined;
+    paidRows.push({
+      id: fullPayment.id,
+      guestId: fullPayment.payerGuestId,
+      name: fpGuest ? getGuestDisplayLabel(fpGuest, fpIdx) : fullPayment.payerName,
+      amount: fullPayment.amount,
+      method: fullPayment.method,
+      methodLabel: getPaymentMethodLabel(fullPayment.method),
+      scope: 'full',
+      isBirthdayCourtesy: fullPayment.method === 'birthday_courtesy',
+    });
+  } else {
+    for (let idx = 0; idx < guests.length; idx++) {
+      const g = guests[idx];
+      const payment = paymentStatus.individualPaymentsByGuestId[g.id];
+      if (!payment) continue;
+      paidRows.push({
+        id: payment.id,
+        guestId: g.id,
+        name: getGuestDisplayLabel(g, idx),
+        amount: payment.amount,
+        method: payment.method,
+        methodLabel: getPaymentMethodLabel(payment.method),
+        scope: payment.scope,
+        isBirthdayCourtesy: payment.method === 'birthday_courtesy',
+      });
+    }
+  }
+
+  // Build "⏳ Faltam pagar" rows
+  const pendingRows: TableTransparencyPendingRow[] = [];
+  if (!fullPayment) {
+    if (!isBirthdayGoalReached) {
+      if (!hostIndividualPayment) {
+        pendingRows.push({
+          guestId: hostGuest.id,
+          name: getGuestDisplayLabel(hostGuest, hostIdx),
+          amount: hostIndividualTotal,
+          isBirthdayHost: Boolean(hostGuest.isBirthdayPerson || isBirthdayReservation),
+        });
+      }
+      pendingRows.push(...otherGuestsPending);
+    } else {
+      pendingRows.push(...otherGuestsPending);
+      // Once all other paying guests settled, if birthday host exceeded the cap (> R$ 120),
+      // list only the remaining difference for transparency until host settles it
+      if (
+        allOtherGuestsPaid &&
+        !hostIndividualPayment &&
+        hostRemainingAfterCourtesy > 0
+      ) {
+        pendingRows.push({
+          guestId: hostGuest.id,
+          name: hostName,
+          amount: hostRemainingAfterCourtesy,
+          isBirthdayHost: true,
+          isCourtesyDifference: true,
+        });
+      }
+    }
+  }
+
+  // Paying counters
+  const payingGuestsCount = isBirthdayGoalReached
+    ? nonHostGuests.length
+    : guests.length;
+  const paidPayingGuestsCount = fullPayment
+    ? payingGuestsCount
+    : isBirthdayGoalReached
+      ? nonHostGuests.filter(({ guest }) =>
+          Boolean(paymentStatus.individualPaymentsByGuestId[guest.id])
+        ).length
+      : paymentStatus.paidGuestIds.length;
+
+  const allPayingGuestsSettled =
+    Boolean(fullPayment) ||
+    (isBirthdayGoalReached ? allOtherGuestsPaid : pendingRows.length === 0);
+
+  return {
+    payingGuestsCount,
+    paidPayingGuestsCount,
+    allPayingGuestsSettled,
+    paidRows,
+    pendingRows,
+    birthdayCheckout: {
+      isBirthdayGoalReached,
+      isCurrentUserBirthdayHost,
+      hostGuestId: hostGuest.id,
+      hostName,
+      confirmedGuests: birthdaySummary.confirmedGuests,
+      targetGuests: birthdaySummary.targetGuests,
+      maxCap: birthdaySummary.maxCap,
+      hostIndividualTotal,
+      courtesyAmount,
+      hostRemainingAfterCourtesy,
+      otherGuestsPending,
+      allOtherGuestsPaid,
+      hostSettled,
+      birthdayCourtesyConfirmed,
+    },
   };
 }
 

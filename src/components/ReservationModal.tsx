@@ -46,6 +46,7 @@ export interface ReservationDraftResult {
   bookingBenefit: BookingBenefit;
   isBirthdayReservation: boolean;
   birthdayMaxCap?: number;
+  birthdayHostName?: string;
 }
 
 interface ReservationModalProps {
@@ -126,6 +127,8 @@ export function ReservationModal({
   const [isBirthdayReservation, setIsBirthdayReservation] = useState<boolean>(
     Boolean(restaurant.birthdayFreeFor8 && isBirthdaySearch)
   );
+  const [birthdayHostName, setBirthdayHostName] = useState<string>('');
+  const [birthdayHostError, setBirthdayHostError] = useState<string | null>(null);
   const [imgError, setImgError] = useState(false);
 
   const activeDay =
@@ -158,7 +161,10 @@ export function ReservationModal({
       bookingBenefit: benefit,
       isBirthdayReservation: activeBirthday,
       ...(activeBirthday
-        ? { birthdayMaxCap: restaurant.birthdayMaxCap ?? 120 }
+        ? {
+            birthdayMaxCap: restaurant.birthdayMaxCap ?? 120,
+            birthdayHostName: birthdayHostName.trim(),
+          }
         : {}),
     });
   };
@@ -380,7 +386,7 @@ export function ReservationModal({
               {restaurant.birthdayFreeFor8 && (
                 <div
                   data-testid="birthday-reservation-card"
-                  className={`rounded-2xl border p-3.5 transition-colors ${
+                  className={`rounded-2xl border p-3.5 transition-colors space-y-3 ${
                     isBirthdayReservation
                       ? 'bg-amber-50/85 dark:bg-amber-950/35 border-amber-300 dark:border-amber-800/80'
                       : 'bg-white dark:bg-[#18181B] border-[#E8E6E1] dark:border-[#27272A]'
@@ -404,7 +410,10 @@ export function ReservationModal({
                       role="switch"
                       aria-checked={isBirthdayReservation}
                       data-testid="birthday-reservation-toggle"
-                      onClick={() => setIsBirthdayReservation((prev) => !prev)}
+                      onClick={() => {
+                        setIsBirthdayReservation((prev) => !prev);
+                        setBirthdayHostError(null);
+                      }}
                       className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#EA1D2C] ${
                         isBirthdayReservation
                           ? 'bg-[#EA1D2C]'
@@ -419,6 +428,53 @@ export function ReservationModal({
                       />
                     </button>
                   </div>
+
+                  {isBirthdayReservation && (
+                    <div
+                      data-testid="birthday-host-identification-block"
+                      className="pt-3 border-t border-amber-200/90 dark:border-amber-800/70 space-y-2"
+                    >
+                      <label
+                        htmlFor="birthday-host-name-input"
+                        className="text-xs font-bold text-amber-950 dark:text-amber-100 block"
+                      >
+                        🎂 Quem é o aniversariante do dia?
+                      </label>
+                      <input
+                        id="birthday-host-name-input"
+                        data-testid="birthday-host-name-input"
+                        type="text"
+                        required
+                        maxLength={32}
+                        value={birthdayHostName}
+                        onChange={(e) => {
+                          setBirthdayHostName(e.target.value);
+                          if (birthdayHostError) setBirthdayHostError(null);
+                        }}
+                        placeholder="Digite seu nome (aniversariante e titular da reserva)"
+                        className={`w-full h-10 px-3 rounded-xl border bg-white dark:bg-[#18181B] text-xs font-medium text-[#1A1A1A] dark:text-[#F4F4F5] placeholder:text-[#9CA3AF] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#EA1D2C] transition-colors ${
+                          birthdayHostError
+                            ? 'border-[#EA1D2C] ring-1 ring-[#EA1D2C]/30'
+                            : 'border-amber-300/90 dark:border-amber-800/80'
+                        }`}
+                      />
+                      {birthdayHostError && (
+                        <p
+                          role="alert"
+                          data-testid="birthday-host-name-error"
+                          className="text-[11px] font-semibold text-[#EA1D2C]"
+                        >
+                          {birthdayHostError}
+                        </p>
+                      )}
+                      <p
+                        data-testid="birthday-antifraud-notice"
+                        className="text-[11px] text-amber-900/90 dark:text-amber-200/90 leading-relaxed"
+                      >
+                        Regra antifraude: a cortesia de aniversário é válida exclusivamente para o titular que realiza a reserva (mediante validação de data na conta) após a quitação dos demais convidados.
+                      </p>
+                    </div>
+                  )}
                 </div>
               )}
 
@@ -441,7 +497,20 @@ export function ReservationModal({
               {/* Primary Full-Width Footer CTA */}
               <button
                 type="button"
-                onClick={() => setStep('specialRequest')}
+                onClick={() => {
+                  if (
+                    restaurant.birthdayFreeFor8 &&
+                    isBirthdayReservation &&
+                    birthdayHostName.trim().length === 0
+                  ) {
+                    setBirthdayHostError(
+                      'Informe o nome do aniversariante (titular da reserva) para continuar.'
+                    );
+                    return;
+                  }
+                  setBirthdayHostError(null);
+                  setStep('specialRequest');
+                }}
                 data-testid="reservation-continue-btn"
                 className="w-full h-12 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] text-white font-display font-semibold text-sm transition-colors cursor-pointer"
               >

@@ -102,6 +102,7 @@ export interface TableGuest {
   id: string;
   name: string;
   isHost: boolean;
+  isBirthdayPerson?: boolean;
   restrictions: DietaryRestriction[];
   claimedBySessionId?: string;
   claimedAt?: string;
@@ -130,6 +131,7 @@ export interface Reservation {
   tableGuests: TableGuest[];
   isBirthdayReservation?: boolean;
   birthdayMaxCap?: number;
+  birthdayHostName?: string;
   createdAt: string;
 }
 
@@ -237,7 +239,7 @@ export interface TableReview {
 
 export type TablePaymentScope = 'full' | 'individual';
 
-export type TablePaymentMethod = 'credit_card' | 'pix';
+export type TablePaymentMethod = 'credit_card' | 'pix' | 'birthday_courtesy';
 
 export interface TablePaymentRecord {
   id: string;

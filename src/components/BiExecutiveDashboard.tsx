@@ -1126,15 +1126,25 @@ export function BiExecutiveDashboard({
                         {formatBRL(row.tableTotal)}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <span
-                          className={`font-medium ${
-                            row.hasPayment
-                              ? 'text-emerald-700 dark:text-emerald-400'
-                              : 'text-[#6B7280] dark:text-[#A1A1AA]'
-                          }`}
-                        >
-                          {row.paymentStatusLabel}
-                        </span>
+                        <div className="flex flex-col items-start gap-1">
+                          <span
+                            className={`font-medium ${
+                              row.hasPayment
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-[#6B7280] dark:text-[#A1A1AA]'
+                            }`}
+                          >
+                            {row.paymentStatusLabel}
+                          </span>
+                          {row.birthdayCourtesyApplied && (
+                            <span
+                              data-testid="bi-birthday-courtesy-badge"
+                              className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950/70 border border-amber-300/80 dark:border-amber-800/80 text-[10px] font-bold text-amber-950 dark:text-amber-200"
+                            >
+                              🎂 Cortesia Aniversariante aplicada
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="py-3 px-4 text-right font-mono font-bold tabular-nums whitespace-nowrap">
                         {row.rating !== null ? (

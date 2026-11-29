@@ -328,6 +328,17 @@ export function LiveDataPanel({
                     ⏳ Aguardando pagamento ({formatBRL(realTableTotal)})
                   </span>
                 )}
+                {(tablePayments.some((p) => p.method === 'birthday_courtesy') ||
+                  (birthdaySummary.isGoalReached &&
+                    birthdaySummary.discountAmount > 0 &&
+                    paymentStatus.isFullySettled)) && (
+                  <div
+                    data-testid="panel-birthday-courtesy-applied-badge"
+                    className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 border border-amber-300/80 dark:border-amber-800/80 text-[10px] font-bold text-amber-950 dark:text-amber-200"
+                  >
+                    🎂 Cortesia Aniversariante aplicada
+                  </div>
+                )}
               </div>
             )}
           </div>
@@ -447,6 +458,15 @@ export function LiveDataPanel({
                 : `${birthdaySummary.confirmedGuests}/8 na mesa`}
             </span>
           </div>
+
+          {(tablePayments.some((p) => p.method === 'birthday_courtesy') ||
+            (birthdaySummary.isGoalReached &&
+              birthdaySummary.discountAmount > 0 &&
+              paymentStatus.isFullySettled)) && (
+            <div className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-100 dark:bg-amber-950/60 border border-amber-300/80 dark:border-amber-800/80 text-[11px] font-bold text-amber-950 dark:text-amber-200">
+              🎂 Cortesia Aniversariante aplicada
+            </div>
+          )}
 
           <p
             data-testid="panel-birthday-margin-headline"

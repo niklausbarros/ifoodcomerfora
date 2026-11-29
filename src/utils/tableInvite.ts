@@ -264,6 +264,7 @@ export interface TableInvitePayload {
   note?: string;
   isBirthdayReservation?: boolean;
   birthdayMaxCap?: number;
+  birthdayHostName?: string;
   guests: TableInviteGuestPayload[];
   items: TableInviteItemPayload[];
 }
@@ -279,6 +280,7 @@ interface CompactWirePayload {
   n?: string; // specialNote
   b?: 1; // isBirthdayReservation
   bc?: number; // birthdayMaxCap
+  bn?: string; // birthdayHostName
   g: Array<[string, string, string?]>; // [id, name, restrictionCodes]
   i?: Array<[number, number, string, number?, number?]>; // [itemId, qty, guestId, shared 0|1, viaUpsell 0|1]
 }
@@ -322,6 +324,9 @@ export function encodeTableInvite(state: TableInvitePayload): string {
     ...(state.isBirthdayReservation ? { b: 1 as const } : {}),
     ...(state.isBirthdayReservation && state.birthdayMaxCap
       ? { bc: state.birthdayMaxCap }
+      : {}),
+    ...(state.isBirthdayReservation && state.birthdayHostName?.trim()
+      ? { bn: state.birthdayHostName.trim().slice(0, 40) }
       : {}),
     g: state.guests.slice(0, MAX_TABLE_GUESTS).map((guest, idx) => {
       const rCodes = guest.restrictions
@@ -527,6 +532,12 @@ export function decodeTableInvite(encoded: string): TableInvitePayload | null {
                 : typeof raw.birthdayMaxCap === 'number' && raw.birthdayMaxCap > 0
                   ? raw.birthdayMaxCap
                   : 120,
+            ...(typeof raw.bn === 'string' && raw.bn.trim()
+              ? { birthdayHostName: raw.bn.trim() }
+              : typeof raw.birthdayHostName === 'string' &&
+                  raw.birthdayHostName.trim()
+                ? { birthdayHostName: raw.birthdayHostName.trim() }
+                : {}),
           }
         : {}),
       guests,
@@ -554,6 +565,9 @@ export function buildTableInvitePayloadFromState(
       ? {
           isBirthdayReservation: true,
           birthdayMaxCap: reservation.birthdayMaxCap ?? 120,
+          ...(reservation.birthdayHostName?.trim()
+            ? { birthdayHostName: reservation.birthdayHostName.trim() }
+            : {}),
         }
       : {}),
     guests: reservation.tableGuests.map((g) => ({
@@ -600,12 +614,19 @@ export function hydrateInvitePayload(
   if (!restaurant) return null;
 
   const today = getUpcomingReservationDays()[0];
-  const tableGuests: TableGuest[] = payload.guests.map((g, idx) => ({
-    id: g.id,
-    name: g.name,
-    isHost: g.id === 'host' || idx === 0,
-    restrictions: g.restrictions,
-  }));
+  const isBirthday = Boolean(
+    payload.isBirthdayReservation && restaurant.birthdayFreeFor8
+  );
+  const tableGuests: TableGuest[] = payload.guests.map((g, idx) => {
+    const isHost = g.id === 'host' || idx === 0;
+    return {
+      id: g.id,
+      name: g.name,
+      isHost,
+      ...(isHost && isBirthday ? { isBirthdayPerson: true } : {}),
+      restrictions: g.restrictions,
+    };
+  });
 
   const hostRestrictions = tableGuests[0]?.restrictions ?? [];
 
@@ -652,10 +673,13 @@ export function hydrateInvitePayload(
     bookingBenefit: getBookingBenefitForRestaurant(restaurant, resolvedPeriod),
     restrictions: [...hostRestrictions],
     tableGuests,
-    ...(payload.isBirthdayReservation && restaurant.birthdayFreeFor8
+    ...(isBirthday
       ? {
           isBirthdayReservation: true,
           birthdayMaxCap: payload.birthdayMaxCap ?? restaurant.birthdayMaxCap ?? 120,
+          ...(payload.birthdayHostName?.trim()
+            ? { birthdayHostName: payload.birthdayHostName.trim() }
+            : {}),
         }
       : {}),
     createdAt: new Date().toISOString(),
