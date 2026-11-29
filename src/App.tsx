@@ -12,7 +12,10 @@ import { Act2InHall } from './components/Act2InHall.tsx';
 import { Act3PostVisit } from './components/Act3PostVisit.tsx';
 import { LiveDataPanel } from './components/LiveDataPanel.tsx';
 import { BiExecutiveDashboard } from './components/BiExecutiveDashboard.tsx';
-import { GuestWelcomeModal } from './components/GuestWelcomeModal.tsx';
+import {
+  GuestWelcomeModal,
+  type SelectGuestAttemptResult,
+} from './components/GuestWelcomeModal.tsx';
 import type { ReservationDraftResult } from './components/ReservationModal.tsx';
 import { getRestaurantById } from './data/mockData.ts';
 import {
@@ -51,7 +54,9 @@ import {
   generateReservationCode,
   getCircadianModeFromHour,
   getGuestDisplayLabel,
+  isGuestClaimedByOtherSession,
   isValidBirthdayDayMonth,
+  MAX_GUESTS_PER_TABLE,
   removeLastIdleGuest,
   resolveGuestCouponBasis,
 } from './utils/metrics.ts';
@@ -62,17 +67,17 @@ import {
 import {
   clearAllPersistedData,
   clearSessionGuestLock,
+  getOrCreateClientSessionId,
   loadJourneyState,
   loadSessionGuestLock,
   resetCurrentJourneyOnly,
+  rotateClientSessionId,
   saveJourneyState,
   saveSessionGuestLock,
   type LockedSessionIdentity,
 } from './utils/storage.ts';
 import {
-  buildTableInvitePayloadFromState,
   decodeTableInvite,
-  encodeTableInvite,
   hydrateInvitePayload,
 } from './utils/tableInvite.ts';
 import {
@@ -162,6 +167,13 @@ export default function App() {
     }
     return initial;
   });
+
+  // Unique per-tab/device presence session ID stored ONLY in sessionStorage (`ifood_client_session_id`)
+  const [clientSessionId, setClientSessionId] = useState<string>(() =>
+    getOrCreateClientSessionId()
+  );
+  const clientSessionIdRef = useRef<string>(clientSessionId);
+  clientSessionIdRef.current = clientSessionId;
 
   // Strict per-tab identity lock persisted in sessionStorage (`ifood_session_guest_${code}`)
   const [sessionLock, setSessionLock] = useState<LockedSessionIdentity | null>(() => {
@@ -307,18 +319,48 @@ export default function App() {
           shouldBroadcastSyncRef.current = false;
 
           const tableCode = cloudRes.table.reservation.code;
+          const mySessionId = clientSessionIdRef.current;
           const existingLock = loadSessionGuestLock(tableCode);
+          const matchedGuestIdx = existingLock
+            ? cloudRes.table.guests.findIndex((g) => g.id === existingLock.guestId)
+            : -1;
+          const matchedGuest =
+            matchedGuestIdx >= 0 ? cloudRes.table.guests[matchedGuestIdx] : null;
           const validExistingGuestLock =
             existingLock &&
             !existingLock.isHost &&
-            cloudRes.table.guests.some((g) => g.id === existingLock.guestId)
+            matchedGuest &&
+            !isGuestClaimedByOtherSession(matchedGuest, mySessionId)
               ? existingLock
               : null;
+
+          // If this tab already holds a valid guest lock on reload and cloud missed claim stamp, restore claim stamp
+          let hydratedReservation = cloudRes.table.reservation;
+          if (
+            validExistingGuestLock &&
+            matchedGuest &&
+            matchedGuest.claimedBySessionId !== mySessionId
+          ) {
+            const stampedGuest: TableGuest = {
+              ...matchedGuest,
+              claimedBySessionId: mySessionId,
+              claimedAt: matchedGuest.claimedAt || new Date().toISOString(),
+            };
+            hydratedReservation = {
+              ...hydratedReservation,
+              tableGuests: hydratedReservation.tableGuests.map((g) =>
+                g.id === stampedGuest.id ? stampedGuest : g
+              ),
+            };
+            void runCloudWrite(() =>
+              syncUpsertGuest(tableCode, stampedGuest, matchedGuestIdx)
+            );
+          }
 
           setSessionLock(validExistingGuestLock);
           setJourney((prev) => ({
             ...prev,
-            reservation: cloudRes.table!.reservation,
+            reservation: hydratedReservation,
             orderItems: cloudRes.table!.tableItems,
             tableReviews: cloudRes.table!.tableReviews,
             tablePayments: cloudRes.table!.tablePayments,
@@ -881,10 +923,20 @@ export default function App() {
         journey.extractedCompanions,
         extractCompanionsFromQuery(journey.searchQuery)
       );
+      const nowIso = new Date().toISOString();
+      const mySessionId = clientSessionIdRef.current;
       const generatedGuests = buildInitialTableGuests(
         draft.guests,
         journey.restrictions,
         effectiveCompanions
+      ).map((g) =>
+        g.isHost
+          ? {
+              ...g,
+              claimedBySessionId: mySessionId,
+              claimedAt: nowIso,
+            }
+          : g
       );
       const newReservation = {
         code: generateReservationCode(),
@@ -909,7 +961,7 @@ export default function App() {
                 draft.birthdayMaxCap ?? restaurant.birthdayMaxCap ?? 120,
             }
           : {}),
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
       };
       const hostGuest = generatedGuests.find((g) => g.isHost) ?? generatedGuests[0];
       const hostLock: LockedSessionIdentity = {
@@ -1134,76 +1186,186 @@ export default function App() {
 
   // Real in-app simulation of opening the generated ?code=...&mesa=... link as an invited friend (no window.open!)
   const handleOpenAsGuestPreview = useCallback(() => {
-    if (!journey.reservation) return;
-    const encoded = encodeTableInvite(
-      buildTableInvitePayloadFromState(journey.reservation, journey.orderItems)
-    );
-    const decoded = decodeTableInvite(encoded);
-    const hydrated = decoded ? hydrateInvitePayload(decoded) : null;
-    if (!hydrated) return;
+    const current = journeyRef.current;
+    if (!current.reservation) return;
 
-    clearSessionGuestLock(hydrated.reservation.code);
+    // Assign a fresh per-tab session ID for local preview so any previously claimed names appear locked accurately
+    const freshSessionId = rotateClientSessionId();
+    clientSessionIdRef.current = freshSessionId;
+    setClientSessionId(freshSessionId);
+
+    clearSessionGuestLock(current.reservation.code);
     setSessionLock(null);
     lastSommelierKeyRef.current = '';
     setSommelierSheetOpen(false);
     setJourney((prev) => ({
       ...prev,
-      reservation: hydrated.reservation,
-      orderItems: hydrated.orderItems,
       activeAct: 2,
       sommelierRecommendation: null,
     }));
     setWelcomeModalOpen(true);
-  }, [journey.reservation, journey.orderItems]);
+  }, []);
 
   const handleSelectExistingGuestFromWelcome = useCallback(
-    (guestId: string) => {
+    async (guestId: string): Promise<SelectGuestAttemptResult> => {
       const currentRes = journeyRef.current.reservation;
-      const guests = currentRes?.tableGuests ?? [];
-      const pickedIdx = guests.findIndex((g) => g.id === guestId);
-      const picked = pickedIdx >= 0 ? guests[pickedIdx] : undefined;
+      if (!currentRes) return { ok: false };
+
+      const mySessionId = clientSessionIdRef.current;
+      const localGuests = currentRes.tableGuests ?? [];
+      const localPicked = localGuests.find((g) => g.id === guestId);
       // Never allow an invited guest to claim the Host profile
-      if (!currentRes || !picked || picked.isHost) return;
+      if (!localPicked || localPicked.isHost) return { ok: false };
+
+      // Fast local check before hitting the network
+      if (isGuestClaimedByOtherSession(localPicked, mySessionId)) {
+        return { ok: false, blockedName: localPicked.name };
+      }
+
+      // Fresh cloud race-condition check right before confirming entry
+      let latestGuests = localGuests;
+      const liveRes = await fetchLiveTable(currentRes.code);
+      setCloudSyncStatus(liveRes.ok ? 'cloud' : 'local');
+      if (liveRes.ok && liveRes.table && liveRes.table.guests.length > 0) {
+        latestGuests = liveRes.table.guests;
+      }
+
+      const pickedIdx = latestGuests.findIndex((g) => g.id === guestId);
+      const picked = pickedIdx >= 0 ? latestGuests[pickedIdx] : undefined;
+      if (!picked || picked.isHost) return { ok: false };
+
+      if (isGuestClaimedByOtherSession(picked, mySessionId)) {
+        // Sync fresher remote presence locks immediately into local state so UI reflects the lock
+        setJourney((prev) => {
+          if (!prev.reservation || prev.reservation.code !== currentRes.code) {
+            return prev;
+          }
+          return {
+            ...prev,
+            reservation: {
+              ...prev.reservation,
+              guests: latestGuests.length,
+              tableGuests: latestGuests,
+            },
+          };
+        });
+        return { ok: false, blockedName: picked.name };
+      }
+
+      const claimedGuest: TableGuest = {
+        ...picked,
+        claimedBySessionId: mySessionId,
+        claimedAt: new Date().toISOString(),
+      };
+      const updatedGuests = latestGuests.map((g) =>
+        g.id === claimedGuest.id ? claimedGuest : g
+      );
 
       const guestLock: LockedSessionIdentity = {
-        guestId: picked.id,
+        guestId: claimedGuest.id,
         isHost: false,
       };
       saveSessionGuestLock(currentRes.code, guestLock);
       setSessionLock(guestLock);
-      setJourney((prev) => ({
-        ...prev,
-        activeGuestId: picked.id,
-      }));
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => {
+        if (!prev.reservation || prev.reservation.code !== currentRes.code) {
+          return prev;
+        }
+        return {
+          ...prev,
+          activeGuestId: claimedGuest.id,
+          reservation: {
+            ...prev.reservation,
+            guests: updatedGuests.length,
+            tableGuests: updatedGuests,
+          },
+        };
+      });
+
+      await runCloudWrite(() =>
+        syncUpsertGuest(currentRes.code, claimedGuest, pickedIdx)
+      );
+
       setWelcomeModalOpen(false);
-      setJoinedGuestNotice(getGuestDisplayLabel(picked, pickedIdx));
+      setJoinedGuestNotice(getGuestDisplayLabel(claimedGuest, pickedIdx));
       clearMesaQueryParam();
+      return { ok: true };
     },
-    []
+    [runCloudWrite]
   );
 
   const handleClaimBlankGuestFromWelcome = useCallback(
-    (guestId: string, name: string, restrictions: DietaryRestriction[]) => {
+    async (guestId: string, name: string, restrictions: DietaryRestriction[]) => {
       const cleanName = name.trim();
       const current = journeyRef.current;
       const currentRes = current.reservation;
       if (!cleanName || !currentRes) return;
 
-      const guestIdx = currentRes.tableGuests.findIndex((g) => g.id === guestId);
-      if (guestIdx < 0) return;
+      const mySessionId = clientSessionIdRef.current;
+      let latestGuests = currentRes.tableGuests;
+      const liveRes = await fetchLiveTable(currentRes.code);
+      setCloudSyncStatus(liveRes.ok ? 'cloud' : 'local');
+      if (liveRes.ok && liveRes.table && liveRes.table.guests.length > 0) {
+        latestGuests = liveRes.table.guests;
+      }
 
-      const existingSlot = currentRes.tableGuests[guestIdx];
-      if (existingSlot.isHost) return;
+      // Check if the targeted blank slot is still unclaimed; if taken in the same second, pick another free blank slot
+      let targetIdx = latestGuests.findIndex(
+        (g) =>
+          g.id === guestId &&
+          !g.isHost &&
+          g.name.trim().length === 0 &&
+          !isGuestClaimedByOtherSession(g, mySessionId)
+      );
+      if (targetIdx < 0) {
+        targetIdx = latestGuests.findIndex(
+          (g) =>
+            !g.isHost &&
+            g.name.trim().length === 0 &&
+            !isGuestClaimedByOtherSession(g, mySessionId)
+        );
+      }
 
-      const updatedGuest: TableGuest = {
-        ...existingSlot,
-        name: cleanName,
-        restrictions:
-          restrictions.length > 0 ? [...restrictions] : [...existingSlot.restrictions],
-      };
+      const nowIso = new Date().toISOString();
+      let finalGuest: TableGuest;
+      let updatedGuests: TableGuest[];
+      let finalIndex: number;
+
+      if (targetIdx >= 0) {
+        const existingSlot = latestGuests[targetIdx];
+        finalGuest = {
+          ...existingSlot,
+          name: cleanName,
+          restrictions:
+            restrictions.length > 0
+              ? [...restrictions]
+              : [...existingSlot.restrictions],
+          claimedBySessionId: mySessionId,
+          claimedAt: nowIso,
+        };
+        updatedGuests = latestGuests.map((g) =>
+          g.id === finalGuest.id ? finalGuest : g
+        );
+        finalIndex = targetIdx;
+      } else {
+        // Fallback: all blank slots were claimed concurrently, append as a new guest up to max capacity
+        if (latestGuests.length >= MAX_GUESTS_PER_TABLE) return;
+        finalGuest = {
+          id: `guest-join-${Date.now().toString(36)}`,
+          name: cleanName,
+          isHost: false,
+          restrictions: [...restrictions],
+          claimedBySessionId: mySessionId,
+          claimedAt: nowIso,
+        };
+        updatedGuests = [...latestGuests, finalGuest];
+        finalIndex = updatedGuests.length - 1;
+      }
 
       const guestLock: LockedSessionIdentity = {
-        guestId,
+        guestId: finalGuest.id,
         isHost: false,
       };
       saveSessionGuestLock(currentRes.code, guestLock);
@@ -1212,34 +1374,33 @@ export default function App() {
       shouldBroadcastSyncRef.current = true;
       setJourney((prev) => {
         if (!prev.reservation) return prev;
-        const updatedGuests = prev.reservation.tableGuests.map((g) =>
-          g.id === guestId ? updatedGuest : g
-        );
         const updatedOrders = prev.orderItems.map((o) =>
-          o.orderedByGuestId === guestId
+          o.orderedByGuestId === finalGuest.id
             ? { ...o, orderedByName: cleanName }
             : o
         );
         return {
           ...prev,
-          activeGuestId: guestId,
+          activeGuestId: finalGuest.id,
           reservation: {
             ...prev.reservation,
+            guests: updatedGuests.length,
             tableGuests: updatedGuests,
           },
           orderItems: updatedOrders,
         };
       });
-      setWelcomeModalOpen(false);
-      setJoinedGuestNotice(cleanName);
-      clearMesaQueryParam();
 
       const ownedItems = current.orderItems
-        .filter((o) => o.orderedByGuestId === guestId)
+        .filter((o) => o.orderedByGuestId === finalGuest.id)
         .map((o) => ({ ...o, orderedByName: cleanName }));
 
-      void runCloudWrite(async () => {
-        const okGuest = await syncUpsertGuest(currentRes.code, updatedGuest, guestIdx);
+      await runCloudWrite(async () => {
+        const okGuest = await syncUpsertGuest(
+          currentRes.code,
+          finalGuest,
+          finalIndex
+        );
         if (ownedItems.length > 0) {
           await Promise.all(
             ownedItems.map((it) => syncUpsertItem(currentRes.code, it))
@@ -1247,15 +1408,28 @@ export default function App() {
         }
         return okGuest;
       });
+
+      setWelcomeModalOpen(false);
+      setJoinedGuestNotice(cleanName);
+      clearMesaQueryParam();
     },
     [runCloudWrite]
   );
 
   const handleJoinAsNewGuestFromWelcome = useCallback(
-    (name: string, restrictions: DietaryRestriction[]) => {
+    async (name: string, restrictions: DietaryRestriction[]) => {
       const cleanName = name.trim();
       const currentRes = journeyRef.current.reservation;
       if (!cleanName || !currentRes) return;
+
+      const mySessionId = clientSessionIdRef.current;
+      let latestGuests = currentRes.tableGuests;
+      const liveRes = await fetchLiveTable(currentRes.code);
+      setCloudSyncStatus(liveRes.ok ? 'cloud' : 'local');
+      if (liveRes.ok && liveRes.table && liveRes.table.guests.length > 0) {
+        latestGuests = liveRes.table.guests;
+      }
+      if (latestGuests.length >= MAX_GUESTS_PER_TABLE) return;
 
       const newGuestId = `guest-join-${Date.now().toString(36)}`;
       const newGuest: TableGuest = {
@@ -1263,8 +1437,11 @@ export default function App() {
         name: cleanName,
         isHost: false,
         restrictions,
+        claimedBySessionId: mySessionId,
+        claimedAt: new Date().toISOString(),
       };
-      const nextIndex = currentRes.tableGuests.length;
+      const updatedGuests = [...latestGuests, newGuest];
+      const nextIndex = updatedGuests.length - 1;
 
       const guestLock: LockedSessionIdentity = {
         guestId: newGuestId,
@@ -1276,7 +1453,6 @@ export default function App() {
       shouldBroadcastSyncRef.current = true;
       setJourney((prev) => {
         if (!prev.reservation) return prev;
-        const updatedGuests = [...prev.reservation.tableGuests, newGuest];
         return {
           ...prev,
           activeGuestId: newGuestId,
@@ -1287,13 +1463,14 @@ export default function App() {
           },
         };
       });
+
+      await runCloudWrite(() =>
+        syncUpsertGuest(currentRes.code, newGuest, nextIndex)
+      );
+
       setWelcomeModalOpen(false);
       setJoinedGuestNotice(cleanName);
       clearMesaQueryParam();
-
-      void runCloudWrite(() =>
-        syncUpsertGuest(currentRes.code, newGuest, nextIndex)
-      );
     },
     [runCloudWrite]
   );
@@ -2341,6 +2518,7 @@ export default function App() {
         <GuestWelcomeModal
           reservation={journey.reservation}
           orderItems={journey.orderItems}
+          mySessionId={clientSessionId}
           onSelectExistingGuest={handleSelectExistingGuestFromWelcome}
           onClaimBlankGuest={handleClaimBlankGuestFromWelcome}
           onJoinAsNewGuest={handleJoinAsNewGuestFromWelcome}

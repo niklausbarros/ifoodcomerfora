@@ -103,6 +103,8 @@ export interface TableGuest {
   name: string;
   isHost: boolean;
   restrictions: DietaryRestriction[];
+  claimedBySessionId?: string;
+  claimedAt?: string;
 }
 
 export interface ExtractedCompanion {

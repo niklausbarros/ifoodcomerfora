@@ -259,6 +259,27 @@ export function getSelectableWelcomeGuests(
   return tableGuests.filter((g) => !g.isHost && g.name.trim().length > 0);
 }
 
+export function isGuestClaimedByOtherSession(
+  guest: Pick<TableGuest, 'id' | 'claimedBySessionId'>,
+  mySessionId: string
+): boolean {
+  const claimer = guest.claimedBySessionId?.trim() ?? '';
+  if (!claimer) return false;
+  return claimer !== mySessionId.trim();
+}
+
+export function canSessionClaimGuest(
+  guest: Pick<TableGuest, 'id' | 'isHost' | 'claimedBySessionId'>,
+  mySessionId: string
+): boolean {
+  return !guest.isHost && !isGuestClaimedByOtherSession(guest, mySessionId);
+}
+
+export function buildGuestOccupiedWarningMessage(guestName: string): string {
+  const cleanName = guestName.trim() || 'Este convidado';
+  return `${cleanName} já está na mesa em outro aparelho — você não pode clicar neste nome. Escolha o seu nome ou toque em 'Outro nome'.`;
+}
+
 
 export function buildInitialTableGuests(
   guestCount: number,

@@ -25,7 +25,9 @@ import {
   SP_GEO_LOCATIONS,
 } from '../data/spGeo.ts';
 import {
+  CLIENT_SESSION_ID_KEY,
   DEFAULT_JOURNEY_STATE,
+  generateClientSessionId,
   getSessionGuestStorageKey,
   sanitizeJourneyStateForStorage,
 } from './storage.ts';
@@ -36,6 +38,7 @@ import {
 import {
   addTableGuest,
   BIRTHDAY_GOAL_GUESTS,
+  buildGuestOccupiedWarningMessage,
   buildInitialTableGuests,
   buildTableInviteUrl,
   calculateBirthdayBenefitSummary,
@@ -46,6 +49,7 @@ import {
   calculateTableSplit,
   canEditOrderItem,
   canModifyGuestInInviteModal,
+  canSessionClaimGuest,
   computeTablePaymentStatus,
   DEFAULT_BIRTHDAY_MAX_CAP,
   detectBirthdayIntent,
@@ -60,6 +64,7 @@ import {
   getGuestInitials,
   getPaymentMethodLabel,
   getSelectableWelcomeGuests,
+  isGuestClaimedByOtherSession,
   isValidBirthdayDayMonth,
   MAX_GUESTS_PER_TABLE,
   removeLastIdleGuest,
@@ -2316,6 +2321,108 @@ test('25. Birthday 8/8 mechanics ("Mesa de 8 = Aniversariante Grátis"), R$ 120 
   const sigWithOptIn = computeTableSyncSignature(eightGuests, [], [], [], optIns);
   assert.notEqual(sigNoOptIn, sigWithOptIn);
 });
+
+test('Real-time guest presence lock: per-tab session ID, occupied detection, exact warning copy, and Firebase claimedBySessionId round-trip + signature diff', () => {
+  // 1. Session ID key and format
+  assert.equal(CLIENT_SESSION_ID_KEY, 'ifood_client_session_id');
+  const sessHost = generateClientSessionId();
+  const sessA = generateClientSessionId();
+  const sessB = generateClientSessionId();
+  assert.match(sessHost, /^sess_\d+_[a-z0-9]+$/);
+  assert.match(sessA, /^sess_\d+_[a-z0-9]+$/);
+  assert.notEqual(sessA, sessB);
+
+  // 2. Presence claim checks (unclaimed, own session, other session, host)
+  const hostGuest = {
+    id: 'host',
+    name: 'Você',
+    isHost: true,
+    restrictions: [],
+    claimedBySessionId: sessHost,
+    claimedAt: '2026-11-28T21:00:00.000Z',
+  };
+  const freeGuest = {
+    id: 'guest-2',
+    name: 'Emanuel',
+    isHost: false,
+    restrictions: [],
+  };
+  const claimedByAGuest = {
+    ...freeGuest,
+    claimedBySessionId: sessA,
+    claimedAt: '2026-11-28T21:01:00.000Z',
+  };
+
+  // Unclaimed guest is free for any invited session
+  assert.equal(isGuestClaimedByOtherSession(freeGuest, sessA), false);
+  assert.equal(canSessionClaimGuest(freeGuest, sessA), true);
+
+  // Same session reloading their own tab is NEVER locked out
+  assert.equal(isGuestClaimedByOtherSession(claimedByAGuest, sessA), false);
+  assert.equal(canSessionClaimGuest(claimedByAGuest, sessA), true);
+
+  // Different session sees the guest as occupied and blocked
+  assert.equal(isGuestClaimedByOtherSession(claimedByAGuest, sessB), true);
+  assert.equal(canSessionClaimGuest(claimedByAGuest, sessB), false);
+
+  // Host is never claimable by invited guests
+  assert.equal(canSessionClaimGuest(hostGuest, sessB), false);
+
+  // 3. Exact required warning message
+  assert.equal(
+    buildGuestOccupiedWarningMessage('Emanuel'),
+    "Emanuel já está na mesa em outro aparelho — você não pode clicar neste nome. Escolha o seu nome ou toque em 'Outro nome'."
+  );
+
+  // 4. Firebase RTDB payload round-trip preserves claimedBySessionId and claimedAt
+  const rest = RESTAURANTS[0];
+  const guestsBefore = [
+    hostGuest,
+    freeGuest,
+    { id: 'guest-3', name: 'Carla', isHost: false, restrictions: [] },
+  ];
+  const guestsAfterClaim = [
+    hostGuest,
+    claimedByAGuest,
+    { id: 'guest-3', name: 'Carla', isHost: false, restrictions: [] },
+  ];
+  const resObj = {
+    code: 'IFD-7741',
+    restaurantId: rest.id,
+    restaurantName: rest.name,
+    neighborhood: rest.neighborhood,
+    cuisine: rest.cuisine,
+    dateIso: '2026-11-28',
+    dateLabel: '28/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 3,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: getBookingBenefitForRestaurant(rest, 'jantar'),
+    restrictions: [],
+    tableGuests: guestsAfterClaim,
+    createdAt: '2026-11-28T21:00:00.000Z',
+  };
+
+  const cloudPayload = buildCloudTablePayload(resObj, [], [], [], []);
+  assert.equal(cloudPayload.guestsMap['host'].claimedBySessionId, sessHost);
+  assert.equal(cloudPayload.guestsMap['guest-2'].claimedBySessionId, sessA);
+  assert.equal(cloudPayload.guestsMap['guest-2'].claimedAt, '2026-11-28T21:01:00.000Z');
+  assert.equal(cloudPayload.guestsMap['guest-3'].claimedBySessionId, undefined);
+
+  const parsed = parseCloudTablePayload(cloudPayload)!;
+  assert.equal(parsed.guests[0].claimedBySessionId, sessHost);
+  assert.equal(parsed.guests[1].claimedBySessionId, sessA);
+  assert.equal(parsed.guests[1].claimedAt, '2026-11-28T21:01:00.000Z');
+  assert.equal(parsed.guests[2].claimedBySessionId, undefined);
+
+  // 5. Polling signature changes immediately when a guest gets claimed by another session
+  const sigBefore = computeTableSyncSignature(guestsBefore, []);
+  const sigAfter = computeTableSyncSignature(guestsAfterClaim, []);
+  assert.notEqual(sigBefore, sigAfter);
+});
+
 
 
 

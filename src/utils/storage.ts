@@ -195,6 +195,38 @@ export interface LockedSessionIdentity {
 }
 
 const SESSION_GUEST_PREFIX = 'ifood_session_guest_';
+export const CLIENT_SESSION_ID_KEY = 'ifood_client_session_id';
+
+export function generateClientSessionId(): string {
+  return `sess_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+}
+
+export function getOrCreateClientSessionId(): string {
+  if (typeof window === 'undefined') {
+    return generateClientSessionId();
+  }
+  try {
+    const existing = window.sessionStorage.getItem(CLIENT_SESSION_ID_KEY)?.trim();
+    if (existing) return existing;
+    const created = generateClientSessionId();
+    window.sessionStorage.setItem(CLIENT_SESSION_ID_KEY, created);
+    return created;
+  } catch {
+    return generateClientSessionId();
+  }
+}
+
+export function rotateClientSessionId(): string {
+  const created = generateClientSessionId();
+  if (typeof window !== 'undefined') {
+    try {
+      window.sessionStorage.setItem(CLIENT_SESSION_ID_KEY, created);
+    } catch {
+      // Ignore storage errors
+    }
+  }
+  return created;
+}
 
 export function getSessionGuestStorageKey(reservationCode: string): string {
   return `${SESSION_GUEST_PREFIX}${reservationCode.trim()}`;

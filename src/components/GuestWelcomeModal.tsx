@@ -1,5 +1,5 @@
-import { useState, type FormEvent } from 'react';
-import { motion } from 'motion/react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { AnimatePresence, motion } from 'motion/react';
 import {
   Users,
   MapPin,
@@ -8,6 +8,9 @@ import {
   UserPlus,
   ArrowRight,
   Gift,
+  Lock,
+  AlertTriangle,
+  Loader2,
 } from 'lucide-react';
 import { DIETARY_RESTRICTIONS } from '../data/mockData.ts';
 import type {
@@ -16,26 +19,40 @@ import type {
   Reservation,
 } from '../types/journey.ts';
 import {
+  buildGuestOccupiedWarningMessage,
   getGuestInitials,
   getSelectableWelcomeGuests,
+  isGuestClaimedByOtherSession,
   MAX_GUESTS_PER_TABLE,
 } from '../utils/metrics.ts';
+
+export interface SelectGuestAttemptResult {
+  ok: boolean;
+  blockedName?: string;
+}
 
 interface GuestWelcomeModalProps {
   reservation: Reservation;
   orderItems: OrderItem[];
-  onSelectExistingGuest: (guestId: string) => void;
+  mySessionId: string;
+  onSelectExistingGuest: (
+    guestId: string
+  ) => Promise<SelectGuestAttemptResult> | SelectGuestAttemptResult;
   onClaimBlankGuest: (
     guestId: string,
     name: string,
     restrictions: DietaryRestriction[]
-  ) => void;
-  onJoinAsNewGuest: (name: string, restrictions: DietaryRestriction[]) => void;
+  ) => Promise<void> | void;
+  onJoinAsNewGuest: (
+    name: string,
+    restrictions: DietaryRestriction[]
+  ) => Promise<void> | void;
 }
 
 export function GuestWelcomeModal({
   reservation,
   orderItems,
+  mySessionId,
   onSelectExistingGuest,
   onClaimBlankGuest,
   onJoinAsNewGuest,
@@ -43,12 +60,48 @@ export function GuestWelcomeModal({
   const [showCustomForm, setShowCustomForm] = useState(false);
   const [customName, setCustomName] = useState('');
   const [customRestrictions, setCustomRestrictions] = useState<DietaryRestriction[]>([]);
+  const [occupiedWarningName, setOccupiedWarningName] = useState<string | null>(null);
+  const [warningPulseKey, setWarningPulseKey] = useState(0);
+  const [checkingGuestId, setCheckingGuestId] = useState<string | null>(null);
+  const [isSubmittingCustom, setIsSubmittingCustom] = useState(false);
+  const warningTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const dismissOccupiedWarning = () => {
+    if (warningTimerRef.current) {
+      clearTimeout(warningTimerRef.current);
+      warningTimerRef.current = null;
+    }
+    setOccupiedWarningName(null);
+  };
+
+  const triggerOccupiedWarning = (guestName: string) => {
+    if (warningTimerRef.current) {
+      clearTimeout(warningTimerRef.current);
+    }
+    setOccupiedWarningName(guestName);
+    setWarningPulseKey((prev) => prev + 1);
+    warningTimerRef.current = setTimeout(() => {
+      setOccupiedWarningName(null);
+      warningTimerRef.current = null;
+    }, 4000);
+  };
+
+  useEffect(() => {
+    return () => {
+      if (warningTimerRef.current) {
+        clearTimeout(warningTimerRef.current);
+      }
+    };
+  }, []);
 
   const totalItemsCount = orderItems.reduce((sum, item) => sum + item.quantity, 0);
   // NEVER list the reservation Host/Titular as a selectable option for invited guests
   const namedGuests = getSelectableWelcomeGuests(reservation.tableGuests);
   const openBlankSlots = reservation.tableGuests.filter(
-    (g) => !g.isHost && g.name.trim().length === 0
+    (g) =>
+      !g.isHost &&
+      g.name.trim().length === 0 &&
+      !isGuestClaimedByOtherSession(g, mySessionId)
   );
   const firstBlankSlot = openBlankSlots[0] ?? null;
   const canAddCustom = reservation.tableGuests.length < MAX_GUESTS_PER_TABLE;
@@ -65,14 +118,38 @@ export function GuestWelcomeModal({
     );
   };
 
-  const handleCustomSubmit = (e: FormEvent) => {
+  const handleGuestCardClick = async (guestId: string, guestName: string, occupied: boolean) => {
+    if (checkingGuestId || isSubmittingCustom) return;
+    if (occupied) {
+      triggerOccupiedWarning(guestName);
+      return;
+    }
+    dismissOccupiedWarning();
+    setCheckingGuestId(guestId);
+    try {
+      const result = await onSelectExistingGuest(guestId);
+      if (!result.ok && result.blockedName) {
+        triggerOccupiedWarning(result.blockedName);
+      }
+    } finally {
+      setCheckingGuestId(null);
+    }
+  };
+
+  const handleCustomSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = customName.trim();
-    if (!trimmed) return;
-    if (firstBlankSlot) {
-      onClaimBlankGuest(firstBlankSlot.id, trimmed, customRestrictions);
-    } else {
-      onJoinAsNewGuest(trimmed, customRestrictions);
+    if (!trimmed || isSubmittingCustom || checkingGuestId) return;
+    dismissOccupiedWarning();
+    setIsSubmittingCustom(true);
+    try {
+      if (firstBlankSlot) {
+        await onClaimBlankGuest(firstBlankSlot.id, trimmed, customRestrictions);
+      } else {
+        await onJoinAsNewGuest(trimmed, customRestrictions);
+      }
+    } finally {
+      setIsSubmittingCustom(false);
     }
   };
 
@@ -161,6 +238,30 @@ export function GuestWelcomeModal({
               Quem é você na mesa?
             </h3>
 
+            {/* Occupied guest warning banner with subtle shake animation */}
+            <AnimatePresence mode="wait">
+              {occupiedWarningName && (
+                <motion.div
+                  key={warningPulseKey}
+                  role="alert"
+                  data-testid="welcome-occupied-alert"
+                  initial={{ opacity: 0, y: -4, x: 0 }}
+                  animate={{ opacity: 1, y: 0, x: [0, -6, 6, -4, 4, 0] }}
+                  exit={{ opacity: 0, y: -4 }}
+                  transition={{ duration: 0.36 }}
+                  className="p-3 rounded-xl bg-red-50 dark:bg-red-950/60 border border-red-300 dark:border-red-800/80 text-red-900 dark:text-red-100 flex items-start gap-2.5 text-xs leading-relaxed shadow-xs"
+                >
+                  <AlertTriangle
+                    className="w-4 h-4 text-[#EA1D2C] dark:text-red-400 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <span className="font-medium">
+                    {buildGuestOccupiedWarningMessage(occupiedWarningName)}
+                  </span>
+                </motion.div>
+              )}
+            </AnimatePresence>
+
             {/* Only render quick-pick buttons for already-named participants (never empty buttons!) */}
             {namedGuests.length > 0 && (
               <div
@@ -168,43 +269,76 @@ export function GuestWelcomeModal({
                   namedGuests.length === 1 ? 'grid-cols-1' : 'grid-cols-2'
                 }`}
               >
-                {namedGuests.map((guest) => (
-                  <button
-                    key={guest.id}
-                    type="button"
-                    data-testid={`welcome-pick-guest-${guest.id}`}
-                    onClick={() => onSelectExistingGuest(guest.id)}
-                    className="p-2.5 rounded-xl bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] hover:border-[#EA1D2C] text-left flex items-center gap-2.5 transition-all cursor-pointer"
-                  >
-                    <span
-                      aria-hidden="true"
-                      className={`w-8 h-8 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
-                        guest.isHost
-                          ? 'bg-[#EA1D2C] text-white'
-                          : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#F4F4F5]'
+                {namedGuests.map((guest) => {
+                  const isOccupied = isGuestClaimedByOtherSession(guest, mySessionId);
+                  const isCheckingThis = checkingGuestId === guest.id;
+                  return (
+                    <button
+                      key={guest.id}
+                      type="button"
+                      data-testid={`welcome-pick-guest-${guest.id}`}
+                      data-occupied={isOccupied ? 'true' : 'false'}
+                      aria-disabled={isOccupied || Boolean(checkingGuestId)}
+                      onClick={() =>
+                        void handleGuestCardClick(guest.id, guest.name, isOccupied)
+                      }
+                      className={`p-2.5 rounded-xl border text-left flex items-center gap-2.5 transition-all ${
+                        isOccupied
+                          ? 'opacity-55 bg-[#F4F3EF] dark:bg-[#141417] border-[#D9D6CE] dark:border-[#27272A] cursor-not-allowed'
+                          : 'bg-white dark:bg-[#18181B] border-[#E8E6E1] dark:border-[#27272A] hover:border-[#EA1D2C] cursor-pointer'
                       }`}
                     >
-                      {getGuestInitials(guest.name)}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="block text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
-                        {guest.isHost ? `${guest.name} (anfitrião)` : guest.name}
+                      <span
+                        aria-hidden="true"
+                        className={`w-8 h-8 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
+                          isOccupied
+                            ? 'bg-[#E5E3DC] dark:bg-[#27272A] text-[#6B7280] dark:text-[#A1A1AA]'
+                            : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#F4F4F5]'
+                        }`}
+                      >
+                        {isCheckingThis ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin text-[#EA1D2C]" />
+                        ) : isOccupied ? (
+                          <Lock className="w-3.5 h-3.5" />
+                        ) : (
+                          getGuestInitials(guest.name)
+                        )}
                       </span>
-                      {guest.restrictions.length > 0 && (
-                        <span className="block text-[10px] text-emerald-700 dark:text-emerald-400 truncate">
-                          {guest.restrictions.join(' · ')}
+                      <span className="min-w-0 flex-1">
+                        <span className="block text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
+                          {guest.name}
                         </span>
-                      )}
-                    </span>
-                  </button>
-                ))}
+                        {isOccupied ? (
+                          <span
+                            data-testid={`welcome-guest-occupied-badge-${guest.id}`}
+                            className="mt-0.5 inline-flex items-center gap-1 text-[10px] font-semibold text-amber-800 dark:text-amber-300"
+                          >
+                            <Lock className="w-2.5 h-2.5 shrink-0" aria-hidden="true" />
+                            <span>Já está na mesa</span>
+                          </span>
+                        ) : isCheckingThis ? (
+                          <span className="block text-[10px] text-[#6B7280] dark:text-[#A1A1AA] truncate">
+                            Verificando mesa...
+                          </span>
+                        ) : guest.restrictions.length > 0 ? (
+                          <span className="block text-[10px] text-emerald-700 dark:text-emerald-400 truncate">
+                            {guest.restrictions.join(' · ')}
+                          </span>
+                        ) : null}
+                      </span>
+                    </button>
+                  );
+                })}
               </div>
             )}
 
             {!firstBlankSlot && canAddCustom && !showCustomForm && (
               <button
                 type="button"
-                onClick={() => setShowCustomForm(true)}
+                onClick={() => {
+                  dismissOccupiedWarning();
+                  setShowCustomForm(true);
+                }}
                 data-testid="welcome-other-name-btn"
                 className="w-full h-11 rounded-xl border border-dashed border-[#D4D1C9] dark:border-[#3F3F46] bg-white/70 dark:bg-[#18181B]/60 hover:border-[#EA1D2C] text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
               >
@@ -215,7 +349,7 @@ export function GuestWelcomeModal({
 
             {shouldRenderNameForm && (
               <form
-                onSubmit={handleCustomSubmit}
+                onSubmit={(e) => void handleCustomSubmit(e)}
                 data-testid="welcome-name-form"
                 className="p-3.5 rounded-2xl bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] space-y-3"
               >
@@ -235,7 +369,10 @@ export function GuestWelcomeModal({
                     required
                     maxLength={24}
                     value={customName}
-                    onChange={(e) => setCustomName(e.target.value)}
+                    onChange={(e) => {
+                      if (occupiedWarningName) dismissOccupiedWarning();
+                      setCustomName(e.target.value);
+                    }}
                     placeholder="Digite seu nome para entrar na mesa"
                     className="w-full h-10 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-sm text-[#1A1A1A] dark:text-[#F4F4F5] placeholder:text-[#9CA3AF] dark:placeholder:text-[#71717A] focus:outline-none focus:border-[#EA1D2C]"
                   />
@@ -269,12 +406,21 @@ export function GuestWelcomeModal({
 
                 <button
                   type="submit"
-                  disabled={!customName.trim()}
+                  disabled={!customName.trim() || isSubmittingCustom || Boolean(checkingGuestId)}
                   data-testid="welcome-claim-submit-btn"
                   className="w-full h-11 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-50 text-white font-display font-semibold text-xs inline-flex items-center justify-center gap-1.5 transition-colors cursor-pointer"
                 >
-                  <span>Entrar na mesa</span>
-                  <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                  {isSubmittingCustom ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                      <span>Entrando na mesa...</span>
+                    </>
+                  ) : (
+                    <>
+                      <span>Entrar na mesa</span>
+                      <ArrowRight className="w-4 h-4" aria-hidden="true" />
+                    </>
+                  )}
                 </button>
               </form>
             )}

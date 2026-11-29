@@ -50,6 +50,8 @@ export interface CloudGuestRecord {
   name: string;
   isHost: boolean;
   restrictions: DietaryRestriction[];
+  claimedBySessionId?: string;
+  claimedAt?: string;
   orderIndex?: number;
   updatedAt?: number;
 }
@@ -135,11 +137,15 @@ export function toCloudGuestRecord(
   guest: TableGuest,
   orderIndex = 0
 ): CloudGuestRecord {
+  const claimedBySessionId = guest.claimedBySessionId?.trim();
+  const claimedAt = guest.claimedAt?.trim();
   return {
     id: guest.id,
     name: guest.name,
     isHost: Boolean(guest.isHost),
     restrictions: Array.isArray(guest.restrictions) ? [...guest.restrictions] : [],
+    ...(claimedBySessionId ? { claimedBySessionId } : {}),
+    ...(claimedAt ? { claimedAt } : {}),
     orderIndex,
     updatedAt: Date.now(),
   };
@@ -266,12 +272,22 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
         : isHost
           ? -1
           : 999;
+    const claimedBySessionId =
+      typeof g.claimedBySessionId === 'string' && g.claimedBySessionId.trim()
+        ? g.claimedBySessionId.trim()
+        : undefined;
+    const claimedAt =
+      typeof g.claimedAt === 'string' && g.claimedAt.trim()
+        ? g.claimedAt.trim()
+        : undefined;
     parsedGuestEntries.push({
       guest: {
         id,
         name: isHost ? name || 'Você' : name,
         isHost,
         restrictions: sanitizeRestrictions(g.restrictions),
+        ...(claimedBySessionId ? { claimedBySessionId } : {}),
+        ...(claimedAt ? { claimedAt } : {}),
       },
       orderIndex,
     });
@@ -606,7 +622,7 @@ export function computeTableSyncSignature(
   const gSig = guests
     .map(
       (g) =>
-        `${g.id}:${g.name}:${g.isHost ? '1' : '0'}:${[...g.restrictions].sort().join(',')}`
+        `${g.id}:${g.name}:${g.isHost ? '1' : '0'}:${g.claimedBySessionId ?? ''}:${[...g.restrictions].sort().join(',')}`
     )
     .join('|');
   const iSig = [...orderItems]
