@@ -25,8 +25,49 @@ export const BI_TABLE_CLOSING_LABELS: Record<BiTableClosingType, string> = {
   divided: 'Conta Dividida (Individual)',
   full_single: '1 Pagou a Mesa Toda',
   mixed_remaining: 'Misto (Cobriu Restante)',
-  solo: 'Mesa Individual (Solo)',
+  solo: 'Mesa Solo',
 };
+
+export interface BiRestaurantOption {
+  key: string;
+  name: string;
+  neighborhood: string;
+  tablesCount: number;
+}
+
+export interface BiDatasetFilterResult {
+  tables: ParsedLiveTable[];
+  history: VisitHistoryRecord[];
+  statusCounts: {
+    all: number;
+    paid: number;
+    detractors: number;
+  };
+}
+
+export interface BiTableSummaryRow {
+  id: string;
+  tableCode: string;
+  restaurantKey: string;
+  restaurantName: string;
+  neighborhood: string;
+  participantsCount: number;
+  grossConsumption: number;
+  birthdayDiscountAmount: number;
+  netPaidGmv: number;
+  hasPayment: boolean;
+  statusCategory: 'settled' | 'partial' | 'open';
+  statusBadge: string;
+  closingType: BiTableClosingType | null;
+  closingTypeLabel: string;
+  paymentMethodLabel: string;
+  birthdayCourtesyApplied: boolean;
+  rating: number | null;
+  reviewsCount: number;
+  isDetractor: boolean;
+  timestampMs: number;
+  dateTimeLabel: string;
+}
 
 export interface BiMixSlice {
   key: string;
@@ -96,6 +137,7 @@ export interface BiAnalyticsResult {
     gmvTotal: number;
     gmvNetPaid: number;
     grossConsumptionTotal: number;
+    openPendingAmount: number;
     totalBirthdayCourtesiesAmount: number;
     totalBirthdayCourtesiesCount: number;
     totalTablesCount: number;
@@ -103,6 +145,7 @@ export interface BiAnalyticsResult {
     avgTicketPerTable: number;
     avgTicketPerPerson: number;
     totalParticipants: number;
+    totalOrganicGuestsPulled: number;
     plgAvgParticipantsPerTable: number;
     plgOrganicGuestsPerBooking: number;
     avgRating: number | null;
@@ -144,6 +187,7 @@ export interface BiAnalyticsResult {
   topRestaurants: BiTopEntityStat[];
   topNeighborhoods: BiTopEntityStat[];
   rows: BiDetailRow[];
+  tableRows: BiTableSummaryRow[];
 }
 
 const ALERT_TAG_NORMALIZED = new Set([
@@ -162,6 +206,200 @@ function normalizeText(value: string): string {
     .replace(/[\u0300-\u036f]/g, '')
     .trim()
     .toLowerCase();
+}
+
+export function getBiRestaurantKey(restaurantName: string): string {
+  return normalizeText(restaurantName || 'restaurante');
+}
+
+function isTableConsideredPaid(table: ParsedLiveTable): boolean {
+  if (table.tablePayments.length > 0) return true;
+  if (table.tableReviews.length > 0) {
+    const split = calculateTableSplit(table.tableItems, table.guests);
+    if (split.tableTotal > 0) return true;
+  }
+  return false;
+}
+
+function tableHasDetractor(
+  table: ParsedLiveTable,
+  detractorHistoryCodes: Set<string>
+): boolean {
+  if (table.tableReviews.some((r) => r.isDetractor || r.rating <= 3)) {
+    return true;
+  }
+  const codeUpper = table.reservation.code.trim().toUpperCase();
+  return codeUpper.length > 0 && detractorHistoryCodes.has(codeUpper);
+}
+
+/**
+ * Extracts all distinct restaurants present in Firebase tables/history for the BI header <select>.
+ */
+export function extractBiRestaurantOptions(
+  tables: ParsedLiveTable[],
+  history: VisitHistoryRecord[]
+): BiRestaurantOption[] {
+  const map = new Map<
+    string,
+    {
+      name: string;
+      neighborhood: string;
+      tableCodes: Set<string>;
+    }
+  >();
+
+  for (const table of tables) {
+    const name = table.reservation.restaurantName.trim();
+    if (!name) continue;
+    const key = getBiRestaurantKey(name);
+    const codeUpper = table.reservation.code.trim().toUpperCase();
+    const existing = map.get(key) ?? {
+      name,
+      neighborhood: table.reservation.neighborhood || 'São Paulo',
+      tableCodes: new Set<string>(),
+    };
+    if (codeUpper) existing.tableCodes.add(codeUpper);
+    map.set(key, existing);
+  }
+
+  for (const visit of history) {
+    const name = visit.restaurantName?.trim();
+    if (!name) continue;
+    const key = getBiRestaurantKey(name);
+    const codeUpper = (
+      visit.reservationCode?.trim() || `HIST-${visit.id.slice(-4).toUpperCase()}`
+    ).toUpperCase();
+    const existing = map.get(key) ?? {
+      name,
+      neighborhood: visit.neighborhood || 'São Paulo',
+      tableCodes: new Set<string>(),
+    };
+    existing.tableCodes.add(codeUpper);
+    map.set(key, existing);
+  }
+
+  return Array.from(map.entries())
+    .map(([key, entry]) => ({
+      key,
+      name: entry.name,
+      neighborhood: entry.neighborhood,
+      tablesCount: Math.max(1, entry.tableCodes.size),
+    }))
+    .sort((a, b) => b.tablesCount - a.tablesCount || a.name.localeCompare(b.name, 'pt-BR'));
+}
+
+/**
+ * Filters raw BI tables & history by restaurant scope and status filter BEFORE analytics
+ * so all KPIs, charts, rankings/tags, table rows, and CSV exports stay 100% synchronized.
+ */
+export function filterBiDataset(
+  tables: ParsedLiveTable[],
+  history: VisitHistoryRecord[],
+  options: {
+    restaurantKey: string;
+    statusFilter: BiTableFilter;
+  }
+): BiDatasetFilterResult {
+  const { restaurantKey, statusFilter } = options;
+
+  const scopedTables =
+    restaurantKey === 'all'
+      ? tables
+      : tables.filter(
+          (t) => getBiRestaurantKey(t.reservation.restaurantName) === restaurantKey
+        );
+
+  const scopedHistory =
+    restaurantKey === 'all'
+      ? history
+      : history.filter(
+          (v) => getBiRestaurantKey(v.restaurantName) === restaurantKey
+        );
+
+  const scopedTableCodes = new Set(
+    scopedTables.map((t) => t.reservation.code.trim().toUpperCase())
+  );
+
+  // Orphan history visits (tables not in /mesas)
+  const orphanHistoryByCode = new Map<string, VisitHistoryRecord[]>();
+  const detractorHistoryCodes = new Set<string>();
+  for (const visit of scopedHistory) {
+    const codeUpper = (
+      visit.reservationCode?.trim() || `HIST-${visit.id.slice(-4).toUpperCase()}`
+    ).toUpperCase();
+    if (visit.rating <= 3) {
+      detractorHistoryCodes.add(codeUpper);
+    }
+    if (!scopedTableCodes.has(codeUpper)) {
+      const arr = orphanHistoryByCode.get(codeUpper) ?? [];
+      arr.push(visit);
+      orphanHistoryByCode.set(codeUpper, arr);
+    }
+  }
+
+  const paidTables = scopedTables.filter((t) => isTableConsideredPaid(t));
+  const detractorTables = scopedTables.filter((t) =>
+    tableHasDetractor(t, detractorHistoryCodes)
+  );
+
+  let orphanPaidCount = 0;
+  let orphanDetractorCount = 0;
+  for (const visits of orphanHistoryByCode.values()) {
+    if (visits.some((v) => v.finalTicket > 0)) orphanPaidCount += 1;
+    if (visits.some((v) => v.rating <= 3)) orphanDetractorCount += 1;
+  }
+
+  const statusCounts = {
+    all: scopedTables.length + orphanHistoryByCode.size,
+    paid: paidTables.length + orphanPaidCount,
+    detractors: detractorTables.length + orphanDetractorCount,
+  };
+
+  if (statusFilter === 'paid') {
+    const paidCodes = new Set(
+      paidTables.map((t) => t.reservation.code.trim().toUpperCase())
+    );
+    const filteredHistory = scopedHistory.filter((v) => {
+      const codeUpper = (
+        v.reservationCode?.trim() || `HIST-${v.id.slice(-4).toUpperCase()}`
+      ).toUpperCase();
+      if (scopedTableCodes.has(codeUpper)) {
+        return paidCodes.has(codeUpper);
+      }
+      return v.finalTicket > 0;
+    });
+    return {
+      tables: paidTables,
+      history: filteredHistory,
+      statusCounts,
+    };
+  }
+
+  if (statusFilter === 'detractors') {
+    const detractorCodes = new Set(
+      detractorTables.map((t) => t.reservation.code.trim().toUpperCase())
+    );
+    const filteredHistory = scopedHistory.filter((v) => {
+      const codeUpper = (
+        v.reservationCode?.trim() || `HIST-${v.id.slice(-4).toUpperCase()}`
+      ).toUpperCase();
+      if (scopedTableCodes.has(codeUpper)) {
+        return detractorCodes.has(codeUpper) && v.rating <= 3;
+      }
+      return v.rating <= 3;
+    });
+    return {
+      tables: detractorTables,
+      history: filteredHistory,
+      statusCounts,
+    };
+  }
+
+  return {
+    tables: scopedTables,
+    history: scopedHistory,
+    statusCounts,
+  };
 }
 
 export function classifyTagSentiment(tag: string): 'positive' | 'alert' {
@@ -281,6 +519,7 @@ export function computeBiAnalytics(
 ): BiAnalyticsResult {
   let gmvTotal = 0;
   let grossConsumptionTotal = 0;
+  let openPendingAmount = 0;
   let totalBirthdayCourtesiesAmount = 0;
   let totalBirthdayCourtesiesCount = 0;
   let paidTablesCount = 0;
@@ -342,6 +581,7 @@ export function computeBiAnalytics(
   const seenReviewKeys = new Set<string>();
   const allReviews: NormalizedReviewRecord[] = [];
   const rows: BiDetailRow[] = [];
+  const tableRows: BiTableSummaryRow[] = [];
 
   for (const table of tables) {
     const code = table.reservation.code.trim();
@@ -507,6 +747,12 @@ export function computeBiAnalytics(
       paidTablesParticipants += guestsCount;
     }
 
+    const tableOpenAmount =
+      isTableSettledByCoherence || isCompletedWithoutPayments
+        ? 0
+        : Math.max(0, roundMoney(itemsTotal - tableSettledAmount));
+    openPendingAmount = roundMoney(openPendingAmount + tableOpenAmount);
+
     // Coherent table status badge & method/closing labels
     const realFinancialMethods = Array.from(
       new Set(
@@ -550,8 +796,8 @@ export function computeBiAnalytics(
 
     const paymentScopeLabel = closingTypeLabel;
 
-    // Aggregate restaurant & neighborhood metrics
-    const restKey = table.restaurant.id || table.reservation.restaurantName;
+    // Aggregate restaurant & neighborhood metrics (keyed by normalized name so ranking & dropdown match 1:1)
+    const restKey = getBiRestaurantKey(table.reservation.restaurantName);
     const restEntry = restaurantAgg.get(restKey) ?? {
       name: table.reservation.restaurantName,
       neighborhood: table.reservation.neighborhood,
@@ -680,6 +926,47 @@ export function computeBiAnalytics(
         dateTimeLabel: formatDateTimeBr(rowMs, table.reservation.dateLabel),
       });
     }
+
+    // Build 1 clean summary row per table for the lean "Últimas Mesas" table
+    const tableReviewLatestMs = table.tableReviews.reduce(
+      (max, r) => Math.max(max, parseIsoOrFallbackMs(r.createdAt, 0)),
+      0
+    );
+    const summaryMs = Math.max(latestPaymentMs, tableReviewLatestMs, table.updatedAt || 0);
+    const tableAvgRating =
+      table.tableReviews.length > 0
+        ? Math.round(
+            (table.tableReviews.reduce((s, r) => s + r.rating, 0) /
+              table.tableReviews.length) *
+              10
+          ) / 10
+        : null;
+    const tableIsDetractor = table.tableReviews.some(
+      (r) => r.isDetractor || r.rating <= 3
+    );
+    tableRows.push({
+      id: `table-${code}`,
+      tableCode: code,
+      restaurantKey: restKey,
+      restaurantName: table.reservation.restaurantName,
+      neighborhood: hoodName,
+      participantsCount: guestsCount,
+      grossConsumption: grossConsumption > 0 ? grossConsumption : tableGmv,
+      birthdayDiscountAmount,
+      netPaidGmv: tableGmv,
+      hasPayment: countsAsPaidTable,
+      statusCategory,
+      statusBadge,
+      closingType,
+      closingTypeLabel,
+      paymentMethodLabel,
+      birthdayCourtesyApplied,
+      rating: tableAvgRating,
+      reviewsCount: table.tableReviews.length,
+      isDetractor: tableIsDetractor,
+      timestampMs: summaryMs,
+      dateTimeLabel: formatDateTimeBr(summaryMs, table.reservation.dateLabel),
+    });
   }
 
   // Merge orphan `/historico` visits that were not already captured via `/mesas`
@@ -740,7 +1027,7 @@ export function computeBiAnalytics(
         paidTablesCount += 1;
         paidTablesParticipants += 1;
 
-        const restKey = visit.restaurantId || visit.restaurantName;
+        const restKey = getBiRestaurantKey(visit.restaurantName);
         const restEntry = restaurantAgg.get(restKey) ?? {
           name: visit.restaurantName,
           neighborhood: visit.neighborhood || 'São Paulo',
@@ -810,6 +1097,32 @@ export function computeBiAnalytics(
       timestampMs: createdMs,
       dateTimeLabel: visit.date || formatDateTimeBr(createdMs),
     });
+
+    if (!seenTableCodes.has(codeUpper)) {
+      tableRows.push({
+        id: `table-hist-${visit.id}`,
+        tableCode: code,
+        restaurantKey: getBiRestaurantKey(visit.restaurantName),
+        restaurantName: visit.restaurantName,
+        neighborhood: visit.neighborhood || 'São Paulo',
+        participantsCount: 1,
+        grossConsumption: roundMoney(visit.finalTicket),
+        birthdayDiscountAmount: 0,
+        netPaidGmv: roundMoney(visit.finalTicket),
+        hasPayment: histPaid,
+        statusCategory: histPaid ? 'settled' : 'open',
+        statusBadge: histBadge,
+        closingType: histPaid ? 'solo' : null,
+        closingTypeLabel: histPaid ? BI_TABLE_CLOSING_LABELS.solo : 'Em aberto',
+        paymentMethodLabel: 'Histórico',
+        birthdayCourtesyApplied: false,
+        rating: visit.rating,
+        reviewsCount: 1,
+        isDetractor,
+        timestampMs: createdMs,
+        dateTimeLabel: visit.date || formatDateTimeBr(createdMs),
+      });
+    }
   }
 
   // Final KPI calculations
@@ -833,6 +1146,7 @@ export function computeBiAnalytics(
     0,
     Math.round((plgAvgParticipantsPerTable - 1) * 100) / 100
   );
+  const totalOrganicGuestsPulled = Math.max(0, totalParticipants - totalTablesCount);
 
   // Reviews, ratings, detractors, tags, CRM ROI
   const totalReviewsCount = allReviews.length;
@@ -1018,8 +1332,12 @@ export function computeBiAnalytics(
     .sort((a, b) => b.gmv - a.gmv || b.tablesCount - a.tablesCount)
     .slice(0, 6);
 
-  // Sort detail rows newest first
+  // Sort detail rows & table summary rows newest first
   rows.sort((a, b) => {
+    if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
+    return b.tableCode.localeCompare(a.tableCode);
+  });
+  tableRows.sort((a, b) => {
     if (b.timestampMs !== a.timestampMs) return b.timestampMs - a.timestampMs;
     return b.tableCode.localeCompare(a.tableCode);
   });
@@ -1029,6 +1347,7 @@ export function computeBiAnalytics(
       gmvTotal: gmvRounded,
       gmvNetPaid: gmvRounded,
       grossConsumptionTotal: grossRounded,
+      openPendingAmount: roundMoney(openPendingAmount),
       totalBirthdayCourtesiesAmount: roundMoney(totalBirthdayCourtesiesAmount),
       totalBirthdayCourtesiesCount,
       totalTablesCount,
@@ -1036,6 +1355,7 @@ export function computeBiAnalytics(
       avgTicketPerTable,
       avgTicketPerPerson,
       totalParticipants,
+      totalOrganicGuestsPulled,
       plgAvgParticipantsPerTable,
       plgOrganicGuestsPerBooking,
       avgRating,
@@ -1077,6 +1397,7 @@ export function computeBiAnalytics(
     topRestaurants,
     topNeighborhoods,
     rows,
+    tableRows,
   };
 }
 

@@ -116,11 +116,15 @@ import {
   sanitizeRtdbKey,
 } from '../services/tableSync.ts';
 import {
+  BI_TABLE_CLOSING_LABELS,
   buildBiCsvContent,
   classifyTableClosingBehavior,
   classifyTagSentiment,
   computeBiAnalytics,
+  extractBiRestaurantOptions,
+  filterBiDataset,
   filterBiDetailRows,
+  getBiRestaurantKey,
 } from './biAnalytics.ts';
 
 test('geographic dictionary integrity: >= 42 SP/Grande SP poles with valid coordinates', () => {
@@ -3145,4 +3149,294 @@ test('28. State Coherence Refactoring (Acts 1-3) & Faithful BI Dashboard (closin
   assert.ok(header.includes('Desconto_Aniversario'));
   assert.ok(header.includes('GMV_Liquido_Pago'));
   assert.ok(header.includes('Status_Pagamento'));
+});
+
+test('29. Lean Executive BI: restaurant & status global filters, 4 KPIs (openPendingAmount, organicGuests), Mesa Solo label, partner tags & 1-row-per-table summary', () => {
+  const restA = RESTAURANTS[0];
+  const restB = RESTAURANTS[1];
+  assert.notEqual(restA.name, restB.name);
+
+  const makeTable = (
+    code: string,
+    rest: typeof restA,
+    guests: { id: string; name: string; isHost: boolean; restrictions: [] }[],
+    items: {
+      menuItemId: number;
+      name: string;
+      category: 'Prato' | 'Bebida' | 'Sobremesa' | 'Entrada' | 'Destaque';
+      price: number;
+      quantity: number;
+      viaUpsellIA: boolean;
+      orderedByGuestId: string;
+      orderedByName: string;
+      sharedWithTable: boolean;
+    }[],
+    payments: {
+      id: string;
+      payerGuestId: string;
+      payerName: string;
+      scope: 'individual' | 'full' | 'remaining' | 'solo' | 'birthday_courtesy' | 'birthday_excess';
+      method: 'pix' | 'credit_card' | 'birthday_courtesy';
+      amount: number;
+      coveredGuestIds: string[];
+      paidAt: string;
+    }[],
+    reviews: {
+      guestId: string;
+      guestName: string;
+      rating: number;
+      tags: string[];
+      isDetractor: boolean;
+      paidAmount: number;
+      couponCode: string;
+      discountPercent: number;
+      maxDiscountCap: number;
+      estimatedIncrementalRevenue: number;
+      message: string;
+      createdAt: string;
+    }[]
+  ) =>
+    parseCloudTablePayload(
+      buildCloudTablePayload(
+        {
+          code,
+          restaurantId: rest.id,
+          restaurantName: rest.name,
+          neighborhood: rest.neighborhood,
+          cuisine: rest.cuisine,
+          dateIso: '2026-11-29',
+          dateLabel: '29/11',
+          timeSlot: '20:00',
+          mealPeriod: 'jantar',
+          guests: guests.length,
+          seatingArea: 'Principal',
+          specialNote: '',
+          bookingBenefit: getBookingBenefitForRestaurant(rest, 'jantar'),
+          restrictions: [],
+          tableGuests: guests,
+          createdAt: '2026-11-29T18:00:00.000Z',
+        },
+        items,
+        reviews,
+        payments
+      )
+    )!;
+
+  // Table 1 (Rest A): Paid 2-person table with 2 reviews (5★ + 2★ detractor) & upsell drink
+  const t1 = makeTable(
+    'IFD-9201',
+    restA,
+    [
+      { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+      { id: 'g2', name: 'Emanuel', isHost: false, restrictions: [] },
+    ],
+    [
+      {
+        menuItemId: 1,
+        name: 'Prato Principal',
+        category: 'Prato',
+        price: 100,
+        quantity: 1,
+        viaUpsellIA: false,
+        orderedByGuestId: 'host',
+        orderedByName: 'Você',
+        sharedWithTable: false,
+      },
+      {
+        menuItemId: 2,
+        name: 'Vinho Taça',
+        category: 'Bebida',
+        price: 50,
+        quantity: 1,
+        viaUpsellIA: true,
+        orderedByGuestId: 'g2',
+        orderedByName: 'Emanuel',
+        sharedWithTable: false,
+      },
+    ],
+    [
+      {
+        id: 'p1',
+        payerGuestId: 'host',
+        payerName: 'Você',
+        scope: 'full',
+        method: 'pix',
+        amount: 150,
+        coveredGuestIds: ['host', 'g2'],
+        paidAt: '2026-11-29T19:00:00.000Z',
+      },
+    ],
+    [
+      {
+        guestId: 'host',
+        guestName: 'Você',
+        rating: 5,
+        tags: ['Comida deliciosa'],
+        isDetractor: false,
+        paidAmount: 150,
+        couponCode: 'CUPA1',
+        discountPercent: 12,
+        maxDiscountCap: 25,
+        estimatedIncrementalRevenue: 130,
+        message: 'Ótimo!',
+        createdAt: '2026-11-29T19:05:00.000Z',
+      },
+      {
+        guestId: 'g2',
+        guestName: 'Emanuel',
+        rating: 2,
+        tags: ['Muito barulho'],
+        isDetractor: true,
+        paidAmount: 0,
+        couponCode: 'VOLTA1',
+        discountPercent: 20,
+        maxDiscountCap: 35,
+        estimatedIncrementalRevenue: 110,
+        message: 'Barulhento',
+        createdAt: '2026-11-29T19:06:00.000Z',
+      },
+    ]
+  );
+
+  // Table 2 (Rest A): Open unpaid table with R$ 80 pending
+  const t2 = makeTable(
+    'IFD-9202',
+    restA,
+    [
+      { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+      { id: 'g2', name: 'Carla', isHost: false, restrictions: [] },
+      { id: 'g3', name: 'Lucas', isHost: false, restrictions: [] },
+    ],
+    [
+      {
+        menuItemId: 3,
+        name: 'Massa',
+        category: 'Prato',
+        price: 80,
+        quantity: 1,
+        viaUpsellIA: false,
+        orderedByGuestId: 'host',
+        orderedByName: 'Você',
+        sharedWithTable: false,
+      },
+    ],
+    [],
+    []
+  );
+
+  // Table 3 (Rest B): Paid Solo table (1 person, 5★)
+  const t3 = makeTable(
+    'IFD-9203',
+    restB,
+    [{ id: 'host', name: 'Você', isHost: true, restrictions: [] }],
+    [
+      {
+        menuItemId: 4,
+        name: 'Salmão',
+        category: 'Prato',
+        price: 90,
+        quantity: 1,
+        viaUpsellIA: false,
+        orderedByGuestId: 'host',
+        orderedByName: 'Você',
+        sharedWithTable: false,
+      },
+    ],
+    [
+      {
+        id: 'p3',
+        payerGuestId: 'host',
+        payerName: 'Você',
+        scope: 'solo',
+        method: 'credit_card',
+        amount: 90,
+        coveredGuestIds: ['host'],
+        paidAt: '2026-11-29T19:15:00.000Z',
+      },
+    ],
+    [
+      {
+        guestId: 'host',
+        guestName: 'Você',
+        rating: 5,
+        tags: ['Ótimo atendimento'],
+        isDetractor: false,
+        paidAmount: 90,
+        couponCode: 'CUPB1',
+        discountPercent: 10,
+        maxDiscountCap: 20,
+        estimatedIncrementalRevenue: 80,
+        message: 'Excelente',
+        createdAt: '2026-11-29T19:20:00.000Z',
+      },
+    ]
+  );
+
+  const allTables = [t1, t2, t3];
+
+  // 1) Dynamic restaurant selector options
+  const options = extractBiRestaurantOptions(allTables, []);
+  assert.equal(options.length, 2);
+  assert.equal(options[0].name, restA.name);
+  assert.equal(options[0].tablesCount, 2);
+  assert.equal(options[1].name, restB.name);
+  assert.equal(options[1].tablesCount, 1);
+
+  // 2) Full network view ('all' + 'all')
+  const netFiltered = filterBiDataset(allTables, [], {
+    restaurantKey: 'all',
+    statusFilter: 'all',
+  });
+  assert.deepEqual(netFiltered.statusCounts, { all: 3, paid: 2, detractors: 1 });
+  const netBi = computeBiAnalytics(netFiltered.tables, netFiltered.history);
+  assert.equal(netBi.kpis.gmvNetPaid, 240);
+  assert.equal(netBi.kpis.openPendingAmount, 80);
+  assert.equal(netBi.kpis.totalTablesCount, 3);
+  assert.equal(netBi.kpis.totalParticipants, 6);
+  assert.equal(netBi.kpis.totalOrganicGuestsPulled, 3);
+  assert.equal(netBi.kpis.plgAvgParticipantsPerTable, 2);
+  assert.equal(netBi.tableRows.length, 3, 'tableRows must be strictly 1 row per table (no duplicate IFD-9201)');
+  assert.equal(BI_TABLE_CLOSING_LABELS.solo, 'Mesa Solo');
+  assert.equal(
+    netBi.tableRows.find((r) => r.tableCode === 'IFD-9203')?.closingTypeLabel,
+    'Mesa Solo'
+  );
+  // Top restaurants keys must match getBiRestaurantKey so clicking a row selects the dropdown option
+  assert.equal(netBi.topRestaurants[0].key, getBiRestaurantKey(restA.name));
+
+  // 3) Single restaurant Partner View (Rest A + 'all')
+  const restAFiltered = filterBiDataset(allTables, [], {
+    restaurantKey: getBiRestaurantKey(restA.name),
+    statusFilter: 'all',
+  });
+  assert.deepEqual(restAFiltered.statusCounts, { all: 2, paid: 1, detractors: 1 });
+  const restABi = computeBiAnalytics(restAFiltered.tables, restAFiltered.history);
+  assert.equal(restABi.kpis.gmvNetPaid, 150);
+  assert.equal(restABi.kpis.openPendingAmount, 80);
+  assert.equal(restABi.kpis.detractorsInterceptedCount, 1);
+  assert.equal(restABi.tableRows.length, 2);
+  // Partner tags strictly belong to Rest A (never Rest B's "Ótimo atendimento")
+  assert.ok(restABi.experience.tagRanking.some((t) => t.tag === 'Muito barulho'));
+  assert.ok(restABi.experience.tagRanking.some((t) => t.tag === 'Comida deliciosa'));
+  assert.ok(!restABi.experience.tagRanking.some((t) => t.tag === 'Ótimo atendimento'));
+
+  // 4) Status pill 'paid' on Rest A recalculates openPendingAmount -> 0 and excludes open t2
+  const restAPaid = filterBiDataset(allTables, [], {
+    restaurantKey: getBiRestaurantKey(restA.name),
+    statusFilter: 'paid',
+  });
+  const restAPaidBi = computeBiAnalytics(restAPaid.tables, restAPaid.history);
+  assert.equal(restAPaidBi.kpis.totalTablesCount, 1);
+  assert.equal(restAPaidBi.kpis.openPendingAmount, 0);
+  assert.equal(restAPaidBi.kpis.gmvNetPaid, 150);
+
+  // 5) Status pill 'detractors' on Rest B yields 0 tables cleanly
+  const restBDetractors = filterBiDataset(allTables, [], {
+    restaurantKey: getBiRestaurantKey(restB.name),
+    statusFilter: 'detractors',
+  });
+  assert.equal(restBDetractors.tables.length, 0);
+  const restBDetBi = computeBiAnalytics(restBDetractors.tables, restBDetractors.history);
+  assert.equal(restBDetBi.kpis.gmvNetPaid, 0);
+  assert.equal(restBDetBi.tableRows.length, 0);
 });
