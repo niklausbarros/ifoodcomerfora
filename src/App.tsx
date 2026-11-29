@@ -51,6 +51,7 @@ import {
   calculateTableSplit,
   canEditOrderItem,
   computeTablePaymentStatus,
+  computeTableTransparencyAndBirthdayCheckout,
   generateReservationCode,
   getCircadianModeFromHour,
   getGuestDisplayLabel,
@@ -1486,11 +1487,63 @@ export default function App() {
     [runCloudWrite]
   );
 
+  const computeAppTableLockState = useCallback(
+    (current: PersistedJourneyState): {
+      isFullySettled: boolean;
+      hasPartialPayment: boolean;
+    } => {
+      if (current.tablePayments.length === 0) {
+        return { isFullySettled: false, hasPartialPayment: false };
+      }
+      const guests = current.reservation?.tableGuests ?? [];
+      const split = calculateTableSplit(current.orderItems, guests);
+      const restRef = current.reservation
+        ? getRestaurantById(current.reservation.restaurantId)
+        : undefined;
+      const birthdaySummary = calculateBirthdayBenefitSummary({
+        isBirthdayReservation: current.reservation?.isBirthdayReservation,
+        restaurantBirthdayEligible: Boolean(restRef?.birthdayFreeFor8),
+        birthdayMaxCap:
+          current.reservation?.birthdayMaxCap ?? restRef?.birthdayMaxCap,
+        tableGuests: guests,
+        split,
+      });
+      const paymentStatus = computeTablePaymentStatus(
+        current.tablePayments,
+        guests,
+        split,
+        birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
+      );
+      const transparency = computeTableTransparencyAndBirthdayCheckout({
+        tableGuests: guests,
+        split,
+        paymentStatus,
+        birthdaySummary,
+        activeGuestId: guests[0]?.id ?? 'host',
+        isBirthdayReservation: current.reservation?.isBirthdayReservation,
+        birthdayHostName: current.reservation?.birthdayHostName,
+      });
+      const isFullySettled =
+        paymentStatus.isFullySettled ||
+        (current.tablePayments.length > 0 && transparency.pendingRows.length === 0);
+      const hasPartialPayment =
+        !isFullySettled && paymentStatus.paidGuestIds.length > 0;
+      return { isFullySettled, hasPartialPayment };
+    },
+    []
+  );
+
   const handleAddOrderItem = useCallback(
     (item: MenuItem, viaUpsellIA: boolean, sharedWithTable = false) => {
       const current = journeyRef.current;
-      // Block adding items once the full table bill has been paid
-      if (current.tablePayments.some((p) => p.scope === 'full')) {
+      const { isFullySettled, hasPartialPayment } =
+        computeAppTableLockState(current);
+      // Block adding any items once the table is 100% settled
+      if (isFullySettled) {
+        return;
+      }
+      // Block adding shared items once at least 1 participant has already paid
+      if (sharedWithTable && hasPartialPayment) {
         return;
       }
       const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
@@ -1530,7 +1583,9 @@ export default function App() {
         }
       }
 
-      const isShared = Boolean(sharedWithTable && guests.length >= 2);
+      const isShared = Boolean(
+        sharedWithTable && !hasPartialPayment && guests.length >= 2
+      );
       const existingIndex = current.orderItems.findIndex(
         (o) =>
           o.menuItemId === item.id &&
@@ -1573,13 +1628,13 @@ export default function App() {
         void runCloudWrite(() => syncUpsertItem(code, resultingItem));
       }
     },
-    [runCloudWrite]
+    [computeAppTableLockState, runCloudWrite]
   );
 
   const handleDecrementOrderItem = useCallback(
     (menuItemId: number) => {
       const current = journeyRef.current;
-      if (current.tablePayments.some((p) => p.scope === 'full')) {
+      if (computeAppTableLockState(current).isFullySettled) {
         return;
       }
       const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
@@ -1632,13 +1687,13 @@ export default function App() {
         }
       }
     },
-    [runCloudWrite]
+    [computeAppTableLockState, runCloudWrite]
   );
 
   const handleIncrementOrderItemByIndex = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
-      if (current.tablePayments.some((p) => p.scope === 'full')) {
+      if (computeAppTableLockState(current).isFullySettled) {
         return;
       }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
@@ -1664,13 +1719,13 @@ export default function App() {
         void runCloudWrite(() => syncUpsertItem(code, incrementedItem));
       }
     },
-    [runCloudWrite]
+    [computeAppTableLockState, runCloudWrite]
   );
 
   const handleDecrementOrderItemByIndex = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
-      if (current.tablePayments.some((p) => p.scope === 'full')) {
+      if (computeAppTableLockState(current).isFullySettled) {
         return;
       }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
@@ -1717,13 +1772,15 @@ export default function App() {
         }
       }
     },
-    [runCloudWrite]
+    [computeAppTableLockState, runCloudWrite]
   );
 
   const handleToggleShareOrderItem = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
-      if (current.tablePayments.some((p) => p.scope === 'full')) {
+      const { isFullySettled, hasPartialPayment } =
+        computeAppTableLockState(current);
+      if (isFullySettled || hasPartialPayment) {
         return;
       }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
@@ -1772,7 +1829,7 @@ export default function App() {
         });
       }
     },
-    [runCloudWrite]
+    [computeAppTableLockState, runCloudWrite]
   );
 
   // Flush the active participant's current order items to Firebase before showing "Pedido realizado!"
@@ -1834,6 +1891,7 @@ export default function App() {
       method: TablePaymentMethod;
       amount: number;
       cardLabel?: string;
+      coveredGuestIds?: string[];
     }) => {
       const current = journeyRef.current;
       if (!current.reservation || isProcessingPayment) return;
@@ -1859,6 +1917,17 @@ export default function App() {
         const payer = guests[payerIdx] ?? guests[0];
         const payerName = getGuestDisplayLabel(payer, payerIdx);
 
+        const normalizedCoveredIds = Array.isArray(payload.coveredGuestIds)
+          ? Array.from(
+              new Set(
+                payload.coveredGuestIds.filter(
+                  (id): id is string =>
+                    typeof id === 'string' && id.trim().length > 0
+                )
+              )
+            )
+          : undefined;
+
         const paymentRecord: TablePaymentRecord = {
           id: `pay-${sanitizeRtdbKey(payer.id)}-${payload.scope}`,
           payerGuestId: payer.id,
@@ -1867,6 +1936,9 @@ export default function App() {
           method: payload.method,
           amount: Number(Math.max(0, payload.amount).toFixed(2)),
           ...(payload.cardLabel ? { cardLabel: payload.cardLabel } : {}),
+          ...(normalizedCoveredIds && normalizedCoveredIds.length > 0
+            ? { coveredGuestIds: normalizedCoveredIds }
+            : {}),
           paidAt: new Date().toISOString(),
         };
 
@@ -1988,6 +2060,8 @@ export default function App() {
       );
       const paidFullSelf =
         couponBasis.ownPayment?.scope === 'full' ||
+        couponBasis.ownPayment?.scope === 'remaining' ||
+        couponBasis.ownPayment?.scope === 'solo' ||
         (!isCollaborative && !couponBasis.coveredByFullPayer);
       const itemsForMessage = paidFullSelf
         ? finalOrderItems

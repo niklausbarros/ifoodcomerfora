@@ -31,6 +31,7 @@ import {
   calculateCouponRule,
   calculateOrderMetrics,
   calculateTableSplit,
+  computeAct3PaymentCoherence,
   computeTablePaymentStatus,
   computeTableTransparencyAndBirthdayCheckout,
   formatBirthdayDayMonthInput,
@@ -59,6 +60,7 @@ interface Act3PostVisitProps {
     method: TablePaymentMethod;
     amount: number;
     cardLabel?: string;
+    coveredGuestIds?: string[];
   }) => Promise<void>;
   rating: number;
   onChangeRating: (stars: number) => void;
@@ -110,6 +112,7 @@ export function Act3PostVisit({
 }: Act3PostVisitProps) {
   const [showItems, setShowItems] = useState(false);
   const [showTransparency, setShowTransparency] = useState(true);
+  const [zeroGuestPayingFriends, setZeroGuestPayingFriends] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
   const [guestBirthdayInput, setGuestBirthdayInput] = useState('');
   const [isSavingBirthdayOptIn, setIsSavingBirthdayOptIn] = useState(false);
@@ -215,9 +218,26 @@ export function Act3PostVisit({
     ]
   );
   const { birthdayCheckout } = transparency;
-  const isBirthdayHostSpecialCheckout =
-    birthdayCheckout.isBirthdayGoalReached &&
-    birthdayCheckout.isCurrentUserBirthdayHost;
+
+  const coherence = useMemo(
+    () =>
+      computeAct3PaymentCoherence({
+        tableGuests,
+        split,
+        paymentStatus,
+        transparency,
+        birthdaySummary,
+        lockedGuestId: evaluator.id,
+      }),
+    [
+      tableGuests,
+      split,
+      paymentStatus,
+      transparency,
+      birthdaySummary,
+      evaluator.id,
+    ]
+  );
 
   const evaluatorRow =
     split.byGuest.find((r) => r.guestId === evaluator.id) ?? split.byGuest[0];
@@ -232,6 +252,11 @@ export function Act3PostVisit({
     [birthdayOptIns, evaluator.id]
   );
 
+  const isCollectiveChoiceMode =
+    coherence.uiMode === 'group_choice_full' ||
+    coherence.uiMode === 'group_choice_remaining';
+  const effectivePayFullSelected = isCollectiveChoiceMode && payFullTable;
+
   const couponBasis = useMemo(
     () =>
       resolveGuestCouponBasis({
@@ -240,7 +265,7 @@ export function Act3PostVisit({
         individualShare:
           individualShare > 0 ? individualShare : rawIndividualShare,
         tableTotal: effectiveTableTotal,
-        payFullTableSelected: payFullTable,
+        payFullTableSelected: effectivePayFullSelected,
         isCollaborative,
         paymentStatus,
       }),
@@ -250,34 +275,33 @@ export function Act3PostVisit({
       individualShare,
       rawIndividualShare,
       effectiveTableTotal,
-      payFullTable,
+      effectivePayFullSelected,
       isCollaborative,
       paymentStatus,
     ]
   );
 
-  const { coveredByFullPayer, ownPayment } = couponBasis;
-  const coveredByFullPayerDisplayName = coveredByFullPayer
+  const coveredByOther = coherence.coveredByOtherPayment;
+  const ownPayment = coherence.ownPayment;
+  const coveredByOtherDisplayName = coveredByOther
     ? getDisplayGuestNameById(
         tableGuests,
-        coveredByFullPayer.payerGuestId,
+        coveredByOther.payerGuestId,
         evaluator.id,
-        coveredByFullPayer.payerName,
+        coveredByOther.payerName,
         { short: true }
       )
     : '';
-  const isActiveGuestPaid = Boolean(coveredByFullPayer || ownPayment);
+  const isActiveGuestPaid = coherence.isAlreadyPaid;
 
-  const fullTablePayableAmount =
-    paymentStatus.alreadyPaidByIndividuals > 0
-      ? paymentStatus.remainingTableAmount
-      : effectiveTableTotal;
-
-  const currentPayAmount = !isCollaborative
-    ? effectiveTableTotal
-    : payFullTable
-      ? fullTablePayableAmount
-      : individualShare;
+  const currentPayAmount =
+    coherence.uiMode === 'solo_direct'
+      ? coherence.myRemainingAmount
+      : coherence.uiMode === 'last_remaining_payer'
+        ? coherence.myRemainingAmount
+        : effectivePayFullSelected
+          ? coherence.remainingTablePayableAmount
+          : coherence.myRemainingAmount;
 
   const previewRule = calculateCouponRule(couponBasis.couponSpentBasis, rating);
 
@@ -289,12 +313,31 @@ export function Act3PostVisit({
     [paymentStatus.guestStatuses, evaluator.id]
   );
 
+  const buildRemainingCoveredIds = (includeSelf: boolean): string[] => {
+    const ids = new Set<string>();
+    if (includeSelf) ids.add(evaluator.id);
+    for (const p of coherence.otherPendingPayers) {
+      ids.add(p.guestId);
+    }
+    if (
+      birthdayCheckout.isBirthdayGoalReached &&
+      !birthdayCheckout.hostSettled &&
+      birthdayCheckout.hostRemainingAfterCourtesy > 0
+    ) {
+      ids.add(birthdayCheckout.hostGuestId);
+    }
+    return Array.from(ids);
+  };
+
   const paymentBadgeLabel = useMemo(() => {
-    if (coveredByFullPayer) {
-      return `Conta quitada por ${coveredByFullPayerDisplayName}`;
+    if (coveredByOther) {
+      return `Conta quitada por ${coveredByOtherDisplayName}`;
     }
     if (ownPayment) {
-      if (ownPayment.method === 'birthday_courtesy') {
+      if (
+        ownPayment.method === 'birthday_courtesy' ||
+        ownPayment.scope === 'birthday_courtesy'
+      ) {
         return '🎂 Cortesia Aniversário';
       }
       if (ownPayment.method === 'pix') {
@@ -302,8 +345,11 @@ export function Act3PostVisit({
       }
       return `Pago no ${ownPayment.cardLabel || 'Cartão •••• 4829'}`;
     }
+    if (coherence.uiMode === 'zero_consumption') {
+      return 'Sem consumo individual na mesa';
+    }
     return null;
-  }, [coveredByFullPayer, coveredByFullPayerDisplayName, ownPayment]);
+  }, [coveredByOther, coveredByOtherDisplayName, ownPayment, coherence.uiMode]);
 
   const handleCopyCoupon = (code: string) => {
     if (navigator.clipboard) {
@@ -314,13 +360,56 @@ export function Act3PostVisit({
   };
 
   const handlePaySubmit = (method: TablePaymentMethod, cardLabel?: string) => {
-    const scope: TablePaymentScope =
-      !isCollaborative || payFullTable ? 'full' : 'individual';
+    if (coherence.uiMode === 'solo_direct') {
+      void onConfirmSimulatedPayment({
+        scope: 'solo',
+        method,
+        amount: coherence.myRemainingAmount,
+        cardLabel,
+        coveredGuestIds: [evaluator.id],
+      });
+      return;
+    }
+
+    if (coherence.uiMode === 'last_remaining_payer') {
+      void onConfirmSimulatedPayment({
+        scope: 'individual',
+        method,
+        amount: coherence.myRemainingAmount,
+        cardLabel,
+        coveredGuestIds: [evaluator.id],
+      });
+      return;
+    }
+
+    if (coherence.uiMode === 'group_choice_full' && payFullTable) {
+      void onConfirmSimulatedPayment({
+        scope: 'full',
+        method,
+        amount: coherence.remainingTablePayableAmount,
+        cardLabel,
+        coveredGuestIds: tableGuests.map((g) => g.id),
+      });
+      return;
+    }
+
+    if (coherence.uiMode === 'group_choice_remaining' && payFullTable) {
+      void onConfirmSimulatedPayment({
+        scope: 'remaining',
+        method,
+        amount: coherence.remainingTablePayableAmount,
+        cardLabel,
+        coveredGuestIds: buildRemainingCoveredIds(true),
+      });
+      return;
+    }
+
     void onConfirmSimulatedPayment({
-      scope,
+      scope: 'individual',
       method,
-      amount: currentPayAmount,
+      amount: coherence.myRemainingAmount,
       cardLabel,
+      coveredGuestIds: [evaluator.id],
     });
   };
 
@@ -434,7 +523,9 @@ export function Act3PostVisit({
               ? 'Seu cupomzinho chegou!'
               : isActiveGuestPaid
                 ? 'Obrigado pela visita!'
-                : 'Fechar conta da mesa'}
+                : coherence.uiMode === 'zero_consumption'
+                  ? 'Avalie sua experiência'
+                  : 'Fechar conta da mesa'}
           </h1>
           <p className="text-sm text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 truncate">
             {reservation.restaurantName} · {reservation.neighborhood}
@@ -512,13 +603,13 @@ export function Act3PostVisit({
           data-testid="act3-toggle-items-btn"
           className="w-full px-4 py-3.5 flex items-center justify-between gap-3 text-left cursor-pointer hover:bg-[#FAF9F6]/60 dark:hover:bg-[#0D0D0F]/40 transition-colors"
         >
-          {coveredByFullPayer ? (
+          {coveredByOther ? (
             <div className="min-w-0">
               <p
                 data-testid="act3-payable-label"
                 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400"
               >
-                Conta quitada por {coveredByFullPayerDisplayName}
+                Sua parte quitada por {coveredByOtherDisplayName}
               </p>
               <p
                 data-testid="act3-payable-amount"
@@ -540,7 +631,15 @@ export function Act3PostVisit({
               >
                 {ownPayment.scope === 'full'
                   ? 'Conta total quitada'
-                  : 'Sua parte quitada'}
+                  : ownPayment.scope === 'remaining'
+                    ? 'Restante da mesa quitado'
+                    : ownPayment.scope === 'birthday_courtesy'
+                      ? 'Cortesia de aniversário confirmada'
+                      : ownPayment.scope === 'birthday_excess'
+                        ? 'Diferença de aniversário quitada'
+                        : ownPayment.scope === 'solo'
+                          ? 'Conta quitada'
+                          : 'Sua parte quitada'}
               </p>
               <p
                 data-testid="act3-payable-amount"
@@ -559,13 +658,13 @@ export function Act3PostVisit({
               </p>
             </div>
           ) : isCollaborative ? (
-            payFullTable ? (
+            effectivePayFullSelected ? (
               <div className="min-w-0">
                 <p
                   data-testid="act3-payable-label"
                   className="text-xs font-semibold text-[#1A1A1A] dark:text-[#E4E4E7]"
                 >
-                  {paymentStatus.alreadyPaidByIndividuals > 0
+                  {coherence.uiMode === 'group_choice_remaining'
                     ? 'Restante da conta da mesa'
                     : 'Total que você vai pagar'}
                 </p>
@@ -573,12 +672,12 @@ export function Act3PostVisit({
                   data-testid="act3-payable-amount"
                   className="font-display text-2xl font-extrabold text-[#EA1D2C] tabular-nums leading-tight mt-0.5"
                 >
-                  {formatBRL(fullTablePayableAmount)}
+                  {formatBRL(coherence.remainingTablePayableAmount)}
                 </p>
                 <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
-                  Conta completa da mesa ({metrics.totalItems}{' '}
-                  {metrics.totalItems === 1 ? 'item' : 'itens'} · {tableGuests.length}{' '}
-                  pessoas)
+                  {coherence.uiMode === 'group_choice_remaining'
+                    ? `Quitação restante (${coherence.otherPendingNamesLabel} + você)`
+                    : `Conta completa da mesa (${metrics.totalItems} ${metrics.totalItems === 1 ? 'item' : 'itens'} · ${tableGuests.length} pessoas)`}
                 </p>
               </div>
             ) : (
@@ -588,13 +687,19 @@ export function Act3PostVisit({
                     data-testid="act3-payable-label"
                     className="text-xs text-[#6B7280] dark:text-[#A1A1AA]"
                   >
-                    Sua parte
+                    {coherence.uiMode === 'zero_consumption'
+                      ? 'Seu consumo'
+                      : 'Sua parte'}
                   </p>
                   <p
                     data-testid="act3-payable-amount"
-                    className="font-display text-xl font-extrabold text-[#EA1D2C] tabular-nums"
+                    className={`font-display text-xl font-extrabold tabular-nums ${
+                      coherence.uiMode === 'zero_consumption'
+                        ? 'text-[#6B7280] dark:text-[#A1A1AA]'
+                        : 'text-[#EA1D2C]'
+                    }`}
                   >
-                    {formatBRL(individualShare)}
+                    {formatBRL(coherence.myRemainingAmount)}
                   </p>
                 </div>
                 <div className="hidden sm:block h-8 w-px bg-[#E8E6E1] dark:bg-[#27272A]" aria-hidden="true" />
@@ -625,7 +730,7 @@ export function Act3PostVisit({
                 data-testid="act3-payable-amount"
                 className="font-display text-xl font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums"
               >
-                {formatBRL(metrics.finalTicket)}
+                {formatBRL(coherence.myRemainingAmount || metrics.finalTicket)}
               </p>
             </div>
           )}
@@ -645,9 +750,11 @@ export function Act3PostVisit({
             data-testid="act3-items-list"
             className="px-4 pb-4 pt-2 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-2"
           >
-            {isCollaborative && payFullTable && !isActiveGuestPaid && (
+            {isCollaborative && effectivePayFullSelected && !isActiveGuestPaid && (
               <p className="text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                Todos os itens de todos os participantes estão incluídos no total.
+                {coherence.uiMode === 'group_choice_remaining'
+                  ? 'Itens pendentes dos participantes restantes incluídos no pagamento.'
+                  : 'Todos os itens de todos os participantes estão incluídos no total.'}
               </p>
             )}
             <ul className="space-y-1.5">
@@ -852,7 +959,15 @@ export function Act3PostVisit({
                         >
                           <span className="font-semibold truncate">
                             {displayName}
-                            {row.scope === 'full' ? ' (Conta toda)' : ''}
+                            {row.scope === 'full'
+                              ? ' (Conta toda)'
+                              : row.scope === 'remaining'
+                                ? ' (Restante da mesa)'
+                                : row.scope === 'birthday_courtesy'
+                                  ? ' (Cortesia 🎂)'
+                                  : row.scope === 'birthday_excess'
+                                    ? ' (Diferença 🎂)'
+                                    : ''}
                           </span>
                           <span className="shrink-0 font-medium text-[11px]">
                             {formatBRL(row.amount)} · {row.methodLabel}
@@ -928,8 +1043,8 @@ export function Act3PostVisit({
         </div>
       )}
 
-      {/* ETAPA A (Caso 1): Alguém da mesa JÁ pagou a conta toda e não foi o participante ativo */}
-      {!campaign && coveredByFullPayer && (
+      {/* REGRA 5: Convidado já coberto por pagamento 'full' ou 'remaining' de outro participante */}
+      {!campaign && coherence.uiMode === 'covered_by_other' && coveredByOther && (
         <div
           role="status"
           data-testid="act3-already-paid-by-other-card"
@@ -941,187 +1056,350 @@ export function Act3PostVisit({
             </div>
             <div className="min-w-0 space-y-1">
               <h2 className="font-display text-base font-bold text-emerald-900 dark:text-emerald-100 leading-snug">
-                A conta da mesa já foi paga!
+                Sua parte já foi paga!
               </h2>
               <p className="text-xs text-emerald-800 dark:text-emerald-200 leading-relaxed tabular-nums">
-                <strong>{coveredByFullPayerDisplayName}</strong> quitou o total da mesa (
-                {formatBRL(coveredByFullPayer.amount)}) via{' '}
-                {getPaymentMethodLabel(coveredByFullPayer.method)}. Obrigado por nos
-                escolher — avalie nosso restaurante e ganhe seu cupomzinho!
+                <strong>{coveredByOtherDisplayName}</strong> já quitou sua parte! Obrigado por nos escolher — avalie e pegue seu cupomzinho.
+              </p>
+              <p className="text-[11px] text-emerald-700/90 dark:text-emerald-300/90 tabular-nums">
+                Pagamento confirmado ({formatBRL(coveredByOther.amount)} via{' '}
+                {getPaymentMethodLabel(coveredByOther.method)}).
               </p>
             </div>
           </div>
         </div>
       )}
 
-      {/* ETAPA A (Caso 2 — Regra Antifraude do Aniversariante na Mesa 8/8) */}
-      {!campaign && !isActiveGuestPaid && isBirthdayHostSpecialCheckout && (
-        <div className="space-y-4">
-          {!birthdayCheckout.allOtherGuestsPaid ? (
-            !payFullTable ? (
-              <div
-                role="status"
-                data-testid="birthday-host-waiting-card"
-                className="rounded-2xl border border-amber-300 dark:border-amber-800/80 bg-amber-50/85 dark:bg-amber-950/35 p-5 space-y-4 transition-colors duration-500"
+      {/* REGRA 1: Convidado com consumo R$ 0 (não aniversariante 8/8) */}
+      {!campaign && coherence.uiMode === 'zero_consumption' && (
+        <div className="space-y-3">
+          <div
+            role="status"
+            data-testid="act3-zero-consumption-card"
+            className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
+          >
+            <div className="space-y-1">
+              <h2 className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5] leading-snug">
+                Você não lançou consumo individual nesta mesa.
+              </h2>
+              <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
+                Não há cobrança pendente no seu nome — sua avaliação e seu cupomzinho já estão liberados abaixo.
+              </p>
+            </div>
+
+            {coherence.otherPendingPayers.length > 0 && !zeroGuestPayingFriends && (
+              <button
+                type="button"
+                data-testid="act3-pay-friends-btn"
+                onClick={() => setZeroGuestPayingFriends(true)}
+                className="w-full h-11 px-3.5 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C] text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] transition-colors cursor-pointer tabular-nums"
               >
-                <div className="space-y-1.5">
-                  <h2 className="font-display text-base font-bold text-amber-950 dark:text-amber-100 leading-snug">
-                    🎂 Sua cortesia de aniversário (até R$ {birthdayCheckout.maxCap}) está reservada!
-                  </h2>
-                  <p className="text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
-                    Aguardando os demais convidados fecharem e pagarem suas partes para liberar sua conta por conta da casa.
+                Quero pagar a conta dos amigos ({formatBRL(coherence.otherPendingTotal)})
+              </button>
+            )}
+          </div>
+
+          {coherence.otherPendingPayers.length > 0 && zeroGuestPayingFriends && (
+            <div className="space-y-3">
+              <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                    Pagando a conta dos amigos ({coherence.otherPendingNamesLabel})
+                  </p>
+                  <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
+                    Total pendente na mesa: {formatBRL(coherence.otherPendingTotal)}
                   </p>
                 </div>
-
-                <div className="space-y-1.5 pt-1 border-t border-amber-200/90 dark:border-amber-800/70">
-                  <p className="text-[11px] font-bold text-amber-900 dark:text-amber-200 tabular-nums">
-                    ⏳ Faltam pagar ({birthdayCheckout.otherGuestsPending.length}{' '}
-                    {birthdayCheckout.otherGuestsPending.length === 1
-                      ? 'convidado'
-                      : 'convidados'}
-                    ):
-                  </p>
-                  <div className="flex flex-wrap gap-1.5 tabular-nums">
-                    {birthdayCheckout.otherGuestsPending.map((p) => (
-                      <span
-                        key={p.guestId}
-                        className="px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#18181B] border border-amber-300/80 dark:border-amber-800/70 text-[11px] font-semibold text-amber-950 dark:text-amber-100"
-                      >
-                        {p.name} — {formatBRL(p.amount)}
-                      </span>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="pt-1 flex justify-end">
-                  <button
-                    type="button"
-                    data-testid="birthday-host-pay-rest-btn"
-                    onClick={() => onTogglePayFullTable(true)}
-                    className="text-xs font-semibold text-[#EA1D2C] hover:underline cursor-pointer"
-                  >
-                    Quero pagar o restante da mesa toda agora →
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <div className="space-y-3">
-                <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 flex items-center justify-between gap-3">
-                  <div className="min-w-0">
-                    <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                      Pagando o restante da mesa toda
-                    </p>
-                    <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5 tabular-nums">
-                      Cortesia de -{formatBRL(birthdayCheckout.courtesyAmount)} já descontada do total.
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    data-testid="birthday-host-back-waiting-btn"
-                    onClick={() => onTogglePayFullTable(false)}
-                    className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#1A1A1A] dark:hover:text-[#F4F4F5] underline shrink-0 cursor-pointer"
-                  >
-                    Voltar
-                  </button>
-                </div>
-
-                <PaymentSimulationCard
-                  reservationCode={reservation.code}
-                  holderName={evaluatorLabel}
-                  amount={fullTablePayableAmount}
-                  isProcessing={isProcessingPayment}
-                  onPay={(method, cardLabel) => {
-                    void onConfirmSimulatedPayment({
-                      scope: 'full',
-                      method,
-                      amount: fullTablePayableAmount,
-                      cardLabel,
-                    });
-                  }}
-                />
-              </div>
-            )
-          ) : (
-            <div
-              role="status"
-              data-testid="birthday-host-unlocked-card"
-              className="rounded-2xl border-2 border-emerald-400/90 dark:border-emerald-700 bg-gradient-to-br from-emerald-50 via-white to-amber-50/75 dark:from-emerald-950/45 dark:via-[#18181B] dark:to-amber-950/30 p-5 space-y-4 transition-colors duration-500"
-            >
-              <div className="space-y-1.5">
-                <h2 className="font-display text-lg font-extrabold text-emerald-950 dark:text-emerald-100 leading-snug">
-                  🎉 Seu aniversário é hoje e o parabéns é por nossa conta!
-                </h2>
-                {birthdayCheckout.hostRemainingAfterCourtesy === 0 ? (
-                  <p
-                    data-testid="birthday-host-zero-copy"
-                    className="text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed tabular-nums"
-                  >
-                    Todos os convidados já quitaram a mesa ({birthdayCheckout.confirmedGuests}/8). Sua conta de{' '}
-                    <strong>{formatBRL(birthdayCheckout.hostIndividualTotal)}</strong> foi 100% zerada pela casa — aproveite!
-                  </p>
-                ) : (
-                  <p
-                    data-testid="birthday-host-difference-copy"
-                    className="text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed tabular-nums"
-                  >
-                    Todos os convidados já quitaram a mesa ({birthdayCheckout.confirmedGuests}/8)! Aplicamos{' '}
-                    <strong>{formatBRL(birthdayCheckout.courtesyAmount)}</strong> de cortesia na sua conta de{' '}
-                    <strong>{formatBRL(birthdayCheckout.hostIndividualTotal)}</strong>. Falta pagar apenas a diferença de{' '}
-                    <strong className="text-[#EA1D2C]">
-                      {formatBRL(birthdayCheckout.hostRemainingAfterCourtesy)}
-                    </strong>
-                    .
-                  </p>
-                )}
-              </div>
-
-              {birthdayCheckout.hostRemainingAfterCourtesy === 0 ? (
                 <button
                   type="button"
-                  disabled={isProcessingPayment}
-                  data-testid="confirm-birthday-courtesy-btn"
-                  onClick={() =>
-                    void onConfirmSimulatedPayment({
-                      scope: 'individual',
-                      method: 'birthday_courtesy',
-                      amount: 0,
-                      cardLabel: 'Cortesia Aniversário',
-                    })
-                  }
-                  className="w-full h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  data-testid="act3-cancel-pay-friends-btn"
+                  onClick={() => setZeroGuestPayingFriends(false)}
+                  className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#1A1A1A] dark:hover:text-[#F4F4F5] underline shrink-0 cursor-pointer"
                 >
-                  <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
-                  <span>
-                    {isProcessingPayment
-                      ? 'Confirmando cortesia...'
-                      : 'Confirmar cortesia e avaliar restaurante'}
-                  </span>
+                  Voltar
                 </button>
-              ) : (
-                <PaymentSimulationCard
-                  reservationCode={reservation.code}
-                  holderName={evaluatorLabel}
-                  amount={birthdayCheckout.hostRemainingAfterCourtesy}
-                  isProcessing={isProcessingPayment}
-                  onPay={(method, cardLabel) => {
-                    void onConfirmSimulatedPayment({
-                      scope: 'individual',
-                      method,
-                      amount: birthdayCheckout.hostRemainingAfterCourtesy,
-                      cardLabel,
-                    });
-                  }}
-                />
-              )}
+              </div>
+
+              <PaymentSimulationCard
+                reservationCode={reservation.code}
+                holderName={evaluatorLabel}
+                amount={coherence.otherPendingTotal}
+                isProcessing={isProcessingPayment}
+                onPay={(method, cardLabel) => {
+                  const isFirstPayment = coherence.paidGuestIds.length === 0;
+                  void onConfirmSimulatedPayment({
+                    scope: isFirstPayment ? 'full' : 'remaining',
+                    method,
+                    amount: coherence.otherPendingTotal,
+                    cardLabel,
+                    coveredGuestIds: isFirstPayment
+                      ? tableGuests.map((g) => g.id)
+                      : buildRemainingCoveredIds(true),
+                  }).then(() => setZeroGuestPayingFriends(false));
+                }}
+              />
             </div>
           )}
         </div>
       )}
 
-      {/* ETAPA A (Caso 3): Participante padrão (ou convidados de mesa de aniversário) ainda não pagou */}
-      {!campaign && !isActiveGuestPaid && !isBirthdayHostSpecialCheckout && (
+      {/* REGRA 6: Aniversariante na Mesa 8/8 (waiting / courtesy / excess) */}
+      {!campaign &&
+        (coherence.uiMode === 'birthday_host_waiting' ||
+          coherence.uiMode === 'birthday_host_courtesy' ||
+          coherence.uiMode === 'birthday_host_excess') && (
+          <div className="space-y-4">
+            {coherence.uiMode === 'birthday_host_waiting' ? (
+              !payFullTable ? (
+                <div
+                  role="status"
+                  data-testid="birthday-host-waiting-card"
+                  className="rounded-2xl border border-amber-300 dark:border-amber-800/80 bg-amber-50/85 dark:bg-amber-950/35 p-5 space-y-4 transition-colors duration-500"
+                >
+                  <div className="space-y-1.5">
+                    <h2 className="font-display text-base font-bold text-amber-950 dark:text-amber-100 leading-snug">
+                      🎂 Sua cortesia de aniversário (até R$ {birthdayCheckout.maxCap}) está reservada!
+                    </h2>
+                    <p className="text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
+                      Aguardando os demais convidados fecharem e pagarem suas partes para liberar sua conta por conta da casa.
+                    </p>
+                  </div>
+
+                  <div className="space-y-1.5 pt-1 border-t border-amber-200/90 dark:border-amber-800/70">
+                    <p className="text-[11px] font-bold text-amber-900 dark:text-amber-200 tabular-nums">
+                      ⏳ Faltam pagar ({coherence.otherPendingPayers.length}{' '}
+                      {coherence.otherPendingPayers.length === 1
+                        ? 'convidado'
+                        : 'convidados'}
+                      ):
+                    </p>
+                    <div className="flex flex-wrap gap-1.5 tabular-nums">
+                      {coherence.otherPendingPayers.map((p) => (
+                        <span
+                          key={p.guestId}
+                          className="px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#18181B] border border-amber-300/80 dark:border-amber-800/70 text-[11px] font-semibold text-amber-950 dark:text-amber-100"
+                        >
+                          {p.name} — {formatBRL(p.amount)}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="pt-1 flex justify-end">
+                    <button
+                      type="button"
+                      data-testid="birthday-host-pay-rest-btn"
+                      onClick={() => onTogglePayFullTable(true)}
+                      className="text-xs font-semibold text-[#EA1D2C] hover:underline cursor-pointer"
+                    >
+                      Quero pagar o restante da mesa toda agora →
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 flex items-center justify-between gap-3">
+                    <div className="min-w-0">
+                      <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                        Pagando o restante da mesa toda
+                      </p>
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400 mt-0.5 tabular-nums">
+                        Cortesia de -{formatBRL(birthdayCheckout.courtesyAmount)} já descontada do total.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="birthday-host-back-waiting-btn"
+                      onClick={() => onTogglePayFullTable(false)}
+                      className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#1A1A1A] dark:hover:text-[#F4F4F5] underline shrink-0 cursor-pointer"
+                    >
+                      Voltar
+                    </button>
+                  </div>
+
+                  <PaymentSimulationCard
+                    reservationCode={reservation.code}
+                    holderName={evaluatorLabel}
+                    amount={coherence.remainingTablePayableAmount}
+                    isProcessing={isProcessingPayment}
+                    onPay={(method, cardLabel) => {
+                      const isFirstPayment = coherence.paidGuestIds.length === 0;
+                      void onConfirmSimulatedPayment({
+                        scope: isFirstPayment ? 'full' : 'remaining',
+                        method,
+                        amount: coherence.remainingTablePayableAmount,
+                        cardLabel,
+                        coveredGuestIds: isFirstPayment
+                          ? tableGuests.map((g) => g.id)
+                          : buildRemainingCoveredIds(true),
+                      });
+                    }}
+                  />
+                </div>
+              )
+            ) : (
+              <div
+                role="status"
+                data-testid="birthday-host-unlocked-card"
+                className="rounded-2xl border-2 border-emerald-400/90 dark:border-emerald-700 bg-gradient-to-br from-emerald-50 via-white to-amber-50/75 dark:from-emerald-950/45 dark:via-[#18181B] dark:to-amber-950/30 p-5 space-y-4 transition-colors duration-500"
+              >
+                <div className="space-y-1.5">
+                  <h2 className="font-display text-lg font-extrabold text-emerald-950 dark:text-emerald-100 leading-snug">
+                    🎉 Seu aniversário é hoje e o parabéns é por nossa conta!
+                  </h2>
+                  {coherence.uiMode === 'birthday_host_courtesy' ? (
+                    <p
+                      data-testid="birthday-host-zero-copy"
+                      className="text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed tabular-nums"
+                    >
+                      Todos os convidados já quitaram a mesa ({birthdayCheckout.confirmedGuests}/8). Sua conta de{' '}
+                      <strong>{formatBRL(birthdayCheckout.hostIndividualTotal)}</strong> foi 100% zerada pela casa — aproveite!
+                    </p>
+                  ) : (
+                    <p
+                      data-testid="birthday-host-difference-copy"
+                      className="text-xs text-emerald-900 dark:text-emerald-200 leading-relaxed tabular-nums"
+                    >
+                      Todos os convidados já quitaram a mesa ({birthdayCheckout.confirmedGuests}/8)! Aplicamos{' '}
+                      <strong>{formatBRL(birthdayCheckout.courtesyAmount)}</strong> de cortesia na sua conta de{' '}
+                      <strong>{formatBRL(birthdayCheckout.hostIndividualTotal)}</strong>. Falta pagar apenas a diferença de{' '}
+                      <strong className="text-[#EA1D2C]">
+                        {formatBRL(birthdayCheckout.hostRemainingAfterCourtesy)}
+                      </strong>
+                      .
+                    </p>
+                  )}
+                </div>
+
+                {coherence.uiMode === 'birthday_host_courtesy' ? (
+                  <button
+                    type="button"
+                    disabled={isProcessingPayment}
+                    data-testid="confirm-birthday-courtesy-btn"
+                    onClick={() =>
+                      void onConfirmSimulatedPayment({
+                        scope: 'birthday_courtesy',
+                        method: 'birthday_courtesy',
+                        amount: 0,
+                        cardLabel: 'Cortesia Aniversário',
+                        coveredGuestIds: [evaluator.id],
+                      })
+                    }
+                    className="w-full h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                    <span>
+                      {isProcessingPayment
+                        ? 'Confirmando cortesia...'
+                        : 'Confirmar cortesia e avaliar restaurante'}
+                    </span>
+                  </button>
+                ) : (
+                  <PaymentSimulationCard
+                    reservationCode={reservation.code}
+                    holderName={evaluatorLabel}
+                    amount={birthdayCheckout.hostRemainingAfterCourtesy}
+                    isProcessing={isProcessingPayment}
+                    onPay={(method, cardLabel) => {
+                      void onConfirmSimulatedPayment({
+                        scope: 'birthday_excess',
+                        method,
+                        amount: birthdayCheckout.hostRemainingAfterCourtesy,
+                        cardLabel,
+                        coveredGuestIds: [evaluator.id],
+                      });
+                    }}
+                  />
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
+      {/* REGRA 2: Mesa solo (1 pessoa) — sem seletor "Como você vai pagar hoje?", direto para Cartão/Pix */}
+      {!campaign && coherence.uiMode === 'solo_direct' && (
         <div className="space-y-4">
-          {isCollaborative && (
+          <PaymentSimulationCard
+            reservationCode={reservation.code}
+            holderName={evaluatorLabel}
+            amount={coherence.myRemainingAmount}
+            isProcessing={isProcessingPayment}
+            onPay={handlePaySubmit}
+          />
+        </div>
+      )}
+
+      {/* REGRA 3: Último pagante restante em grupo — oculta seletor e "Vou pagar a conta toda" */}
+      {!campaign && coherence.uiMode === 'last_remaining_payer' && (
+        <div className="space-y-4">
+          <div
+            data-testid="act3-last-payer-card"
+            className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
+          >
+            {alreadyPaidOthers.length > 0 && (
+              <div
+                data-testid="act3-partial-paid-notice"
+                className="px-3 py-2 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/50 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center flex-wrap gap-x-2 gap-y-1 tabular-nums"
+              >
+                <span className="font-semibold">Já pagaram:</span>
+                {alreadyPaidOthers.map((g) => {
+                  const payerDisplay = getDisplayGuestNameById(
+                    tableGuests,
+                    g.guestId,
+                    evaluator.id,
+                    g.name,
+                    { short: true }
+                  );
+                  return (
+                    <span key={g.guestId} className="inline-flex items-center gap-1 font-medium">
+                      {payerDisplay} ({formatBRL(g.payment?.amount ?? g.shareAmount)}){' '}
+                      <strong>Pago ✓</strong>
+                    </span>
+                  );
+                })}
+              </div>
+            )}
+
+            <p
+              data-testid="act3-last-payer-heading"
+              className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums"
+            >
+              Falta apenas a sua parte:{' '}
+              <span className="text-[#EA1D2C]">
+                {formatBRL(coherence.myRemainingAmount)}
+              </span>
+            </p>
+
+            <p
+              data-testid="act3-coupon-preview-rule"
+              className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums"
+            >
+              Após pagar, seu cupomzinho será calculado sobre{' '}
+              <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
+                {formatBRL(couponBasis.couponSpentBasis)}
+              </strong>{' '}
+              →{' '}
+              <strong className="text-[#EA1D2C]">
+                {previewRule.discountPercent}% OFF (teto {formatBRL(previewRule.maxCap)})
+              </strong>
+            </p>
+          </div>
+
+          <PaymentSimulationCard
+            reservationCode={reservation.code}
+            holderName={evaluatorLabel}
+            amount={coherence.myRemainingAmount}
+            isProcessing={isProcessingPayment}
+            onPay={handlePaySubmit}
+          />
+        </div>
+      )}
+
+      {/* REGRAS 4A e 4B: 2+ pagantes pendentes (group_choice_full ou group_choice_remaining) */}
+      {!campaign &&
+        (coherence.uiMode === 'group_choice_full' ||
+          coherence.uiMode === 'group_choice_remaining') && (
+          <div className="space-y-4">
             <div
               data-testid="act3-payment-selector"
               className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
@@ -1187,7 +1465,7 @@ export function Act3PostVisit({
                       )}
                     </span>
                     <span className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums">
-                      Pagar só minha parte ({formatBRL(individualShare)})
+                      Pagar só minha parte ({formatBRL(coherence.myRemainingAmount)})
                     </span>
                   </div>
                 </button>
@@ -1219,7 +1497,9 @@ export function Act3PostVisit({
                       )}
                     </span>
                     <span className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums">
-                      Vou pagar a conta toda ({formatBRL(fullTablePayableAmount)})
+                      {coherence.uiMode === 'group_choice_full'
+                        ? `Vou pagar a conta toda (${formatBRL(coherence.remainingTablePayableAmount)})`
+                        : `Quitar o restante da mesa (${coherence.otherPendingNamesLabel} + você • ${formatBRL(coherence.remainingTablePayableAmount)})`}
                     </span>
                   </div>
                 </button>
@@ -1239,20 +1519,19 @@ export function Act3PostVisit({
                 </strong>
               </p>
             </div>
-          )}
 
-          <PaymentSimulationCard
-            reservationCode={reservation.code}
-            holderName={evaluatorLabel}
-            amount={currentPayAmount}
-            isProcessing={isProcessingPayment}
-            onPay={handlePaySubmit}
-          />
-        </div>
-      )}
+            <PaymentSimulationCard
+              reservationCode={reservation.code}
+              holderName={evaluatorLabel}
+              amount={currentPayAmount}
+              isProcessing={isProcessingPayment}
+              onPay={handlePaySubmit}
+            />
+          </div>
+        )}
 
-      {/* ETAPA B: Avaliar Restaurante (liberada SOMENTE após conta quitada — própria, cortesia ou por outro amigo) */}
-      {!campaign && isActiveGuestPaid && (
+      {/* ETAPA B: Avaliar Restaurante (liberada após quitação própria, cobertura por amigo, cortesia ou consumo R$ 0) */}
+      {!campaign && coherence.canUnlockRating && !zeroGuestPayingFriends && (
         <div
           data-testid="act3-rating-stage"
           className="space-y-4"

@@ -60,6 +60,8 @@ interface SvgDonutChartProps {
   centerPrimary: string;
   centerSecondary: string;
   testId: string;
+  unitSingular?: string;
+  unitPlural?: string;
 }
 
 function SvgDonutChart({
@@ -68,6 +70,8 @@ function SvgDonutChart({
   centerPrimary,
   centerSecondary,
   testId,
+  unitSingular = 'pgto',
+  unitPlural = 'pgtos',
 }: SvgDonutChartProps) {
   const totalCount = slices.reduce((sum, s) => sum + s.count, 0);
   const radius = 44;
@@ -97,11 +101,11 @@ function SvgDonutChart({
       <p className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA]">
         {title}
       </p>
-      <div className="flex items-center gap-4">
-        <div className="relative w-28 h-28 shrink-0">
+      <div className="flex items-center gap-3.5">
+        <div className="relative w-24 h-24 shrink-0">
           <svg
             viewBox="0 0 120 120"
-            className="w-28 h-28 -rotate-90"
+            className="w-24 h-24 -rotate-90"
             role="img"
             aria-label={`${title}: ${slices.map((s) => `${s.label} ${s.percent}%`).join(', ')}`}
           >
@@ -130,10 +134,10 @@ function SvgDonutChart({
             ))}
           </svg>
           <div className="absolute inset-0 flex flex-col items-center justify-center text-center pointer-events-none">
-            <span className="font-display text-base font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-none">
+            <span className="font-display text-sm font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-none">
               {centerPrimary}
             </span>
-            <span className="text-[10px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5">
+            <span className="text-[10px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 leading-tight px-2">
               {centerSecondary}
             </span>
           </div>
@@ -142,14 +146,14 @@ function SvgDonutChart({
         <div className="flex-1 min-w-0 space-y-2.5">
           {slices.map((slice) => (
             <div key={slice.key} className="space-y-1">
-              <div className="flex items-center justify-between gap-2 text-xs">
-                <span className="flex items-center gap-1.5 min-w-0 text-[#1A1A1A] dark:text-[#F4F4F5] font-medium truncate">
+              <div className="flex items-start justify-between gap-2 text-[11px] leading-snug">
+                <span className="flex items-start gap-1.5 min-w-0 text-[#1A1A1A] dark:text-[#F4F4F5] font-medium">
                   <span
-                    className="w-2.5 h-2.5 rounded-xs shrink-0"
+                    className="w-2.5 h-2.5 mt-0.5 rounded-xs shrink-0"
                     style={{ backgroundColor: slice.color }}
                     aria-hidden="true"
                   />
-                  <span className="truncate">{slice.label}</span>
+                  <span>{slice.label}</span>
                 </span>
                 <span className="font-mono font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums shrink-0">
                   {slice.percent}%
@@ -165,7 +169,7 @@ function SvgDonutChart({
                 />
               </div>
               <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
-                {slice.count} {slice.count === 1 ? 'pgto' : 'pgtos'} ·{' '}
+                {slice.count} {slice.count === 1 ? unitSingular : unitPlural} ·{' '}
                 {formatBRL(slice.amount)}
               </p>
             </div>
@@ -412,14 +416,14 @@ export function BiExecutiveDashboard({
             aria-label="Indicadores Executivos Principais"
             className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-4"
           >
-            {/* KPI 1: GMV no Salão */}
+            {/* KPI 1: GMV Líquido Pago + Cortesias Aplicadas */}
             <article
               data-testid="bi-kpi-gmv"
               className="rounded-xl border border-[#E8E6E1] dark:border-[#27272A] border-t-2 border-t-[#EA1D2C] bg-white dark:bg-[#18181B] p-4 flex flex-col justify-between gap-2"
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-semibold text-[#6B7280] dark:text-[#A1A1AA]">
-                  GMV no Salão
+                  GMV Líquido Pago
                 </span>
                 <CreditCard
                   className="w-4 h-4 text-[#EA1D2C] shrink-0"
@@ -427,15 +431,24 @@ export function BiExecutiveDashboard({
                 />
               </div>
               <p className="font-display text-2xl font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums tracking-tight">
-                {formatBRL(analytics.kpis.gmvTotal)}
+                {formatBRL(analytics.kpis.gmvNetPaid)}
               </p>
-              <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
-                {analytics.kpis.totalTablesCount}{' '}
-                {analytics.kpis.totalTablesCount === 1
-                  ? 'mesa registrada'
-                  : 'mesas registradas'}{' '}
-                · {analytics.kpis.paidTablesCount} pagas
-              </p>
+              <div className="space-y-0.5 text-xs tabular-nums">
+                <p className="text-[#6B7280] dark:text-[#A1A1AA]">
+                  {analytics.kpis.totalTablesCount}{' '}
+                  {analytics.kpis.totalTablesCount === 1
+                    ? 'mesa registrada'
+                    : 'mesas registradas'}{' '}
+                  · {analytics.kpis.paidTablesCount} pagas
+                </p>
+                <p
+                  data-testid="bi-kpi-courtesies"
+                  className="text-[11px] font-semibold text-amber-800 dark:text-amber-300"
+                >
+                  🎂 Cortesias aplicadas:{' '}
+                  {formatBRL(analytics.kpis.totalBirthdayCourtesiesAmount)}
+                </p>
+              </div>
             </article>
 
             {/* KPI 2: Ticket Médio / Mesa */}
@@ -557,7 +570,7 @@ export function BiExecutiveDashboard({
           aria-label="Análises de Pagamento, Margem, Experiência e Ranking"
           className="grid grid-cols-1 lg:grid-cols-2 gap-6"
         >
-          {/* Chart Card 1: Mix de Pagamento & Fechamento */}
+          {/* Chart Card 1: Mix de Pagamento & Comportamento de Fechamento */}
           <div
             data-testid="bi-chart-payment-mix"
             className="rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-5 space-y-5"
@@ -568,41 +581,85 @@ export function BiExecutiveDashboard({
                   Mix de Pagamento &amp; Fechamento
                 </h2>
                 <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] mt-0.5">
-                  Proporção de meios e modalidade de quitação na mesa
+                  Transações financeiras reais e comportamento de quitação por mesa
                 </p>
               </div>
               <span className="text-xs font-mono text-[#6B7280] dark:text-[#A1A1AA] tabular-nums whitespace-nowrap">
                 {analytics.paymentMix.totalPaymentsCount}{' '}
                 {analytics.paymentMix.totalPaymentsCount === 1
                   ? 'transação'
-                  : 'transações'}
+                  : 'transações'}{' '}
+                · {analytics.paymentMix.totalClassifiedTablesCount}{' '}
+                {analytics.paymentMix.totalClassifiedTablesCount === 1
+                  ? 'mesa'
+                  : 'mesas'}
               </span>
             </div>
 
-            {analytics.paymentMix.totalPaymentsCount === 0 ? (
+            {analytics.paymentMix.totalPaymentsCount === 0 &&
+            analytics.paymentMix.totalClassifiedTablesCount === 0 &&
+            analytics.paymentMix.birthdayCourtesies.count === 0 ? (
               <div className="py-8 text-center border-t border-[#E8E6E1] dark:border-[#27272A] text-xs text-[#6B7280] dark:text-[#A1A1AA]">
                 Nenhum pagamento simulado registrado em <code>paymentsMap</code>{' '}
                 ainda. Conclua um pagamento via Cartão ou Pix no Ato 3 para
                 visualizar o mix ao vivo.
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 pt-1 border-t border-[#E8E6E1] dark:border-[#27272A]">
-                <SvgDonutChart
-                  title="Pix vs. Cartão de Crédito"
-                  slices={analytics.paymentMix.byMethod}
-                  centerPrimary={String(analytics.paymentMix.totalPaymentsCount)}
-                  centerSecondary="pagamentos"
-                  testId="bi-donut-method"
-                />
-                <SvgDonutChart
-                  title="Individual vs. Conta Toda"
-                  slices={analytics.paymentMix.byScope}
-                  centerPrimary={formatBRL(
-                    analytics.paymentMix.totalPaymentsAmount
-                  ).replace(',00', '')}
-                  centerSecondary="liquidado"
-                  testId="bi-donut-scope"
-                />
+              <div className="space-y-4 pt-1 border-t border-[#E8E6E1] dark:border-[#27272A]">
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
+                  <SvgDonutChart
+                    title="Mix de Meio de Pagamento (Financeiro Real)"
+                    slices={analytics.paymentMix.byMethod}
+                    centerPrimary={String(analytics.paymentMix.totalPaymentsCount)}
+                    centerSecondary={
+                      analytics.paymentMix.totalPaymentsCount === 1
+                        ? 'transação'
+                        : 'transações'
+                    }
+                    unitSingular="transação"
+                    unitPlural="transações"
+                    testId="bi-donut-method"
+                  />
+                  <SvgDonutChart
+                    title="Comportamento de Fechamento (por Mesa)"
+                    slices={analytics.paymentMix.byTableClosing}
+                    centerPrimary={String(
+                      analytics.paymentMix.totalClassifiedTablesCount
+                    )}
+                    centerSecondary={
+                      analytics.paymentMix.totalClassifiedTablesCount === 1
+                        ? 'mesa paga'
+                        : 'mesas pagas'
+                    }
+                    unitSingular="mesa"
+                    unitPlural="mesas"
+                    testId="bi-donut-scope"
+                  />
+                </div>
+
+                {/* Separate Birthday Courtesies Indicator (never mixed into Pix/Card) */}
+                <div
+                  data-testid="bi-birthday-courtesies-pill"
+                  className="px-3.5 py-2.5 rounded-xl bg-amber-50/85 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-900/60 flex items-center justify-between gap-2 flex-wrap text-xs tabular-nums"
+                >
+                  <span className="font-semibold text-amber-950 dark:text-amber-100">
+                    🎂 Cortesias de Aniversário aplicadas:{' '}
+                    <strong className="font-mono">
+                      {analytics.paymentMix.birthdayCourtesies.count}{' '}
+                      {analytics.paymentMix.birthdayCourtesies.count === 1
+                        ? 'mesa'
+                        : 'mesas'}
+                    </strong>{' '}
+                    •{' '}
+                    <strong className="font-mono text-amber-900 dark:text-amber-200">
+                      {formatBRL(analytics.paymentMix.birthdayCourtesies.amount)}{' '}
+                      abatidos
+                    </strong>
+                  </span>
+                  <span className="text-[11px] text-amber-800/90 dark:text-amber-300/90">
+                    Fora do mix Pix/Cartão
+                  </span>
+                </div>
               </div>
             )}
           </div>
@@ -1082,10 +1139,13 @@ export function BiExecutiveDashboard({
                       Participantes
                     </th>
                     <th className="py-2.5 px-4 text-right whitespace-nowrap">
-                      Total da Mesa
+                      Consumo Bruto
+                    </th>
+                    <th className="py-2.5 px-4 text-right whitespace-nowrap">
+                      GMV Líquido Pago
                     </th>
                     <th className="py-2.5 px-4 whitespace-nowrap">
-                      Status / Pagamento
+                      Status da Mesa
                     </th>
                     <th className="py-2.5 px-4 text-right whitespace-nowrap">
                       Nota
@@ -1122,20 +1182,38 @@ export function BiExecutiveDashboard({
                       <td className="py-3 px-4 text-right font-mono tabular-nums text-[#1A1A1A] dark:text-[#F4F4F5]">
                         {row.participantsCount}
                       </td>
-                      <td className="py-3 px-4 text-right font-mono font-bold tabular-nums text-[#1A1A1A] dark:text-[#F4F4F5] whitespace-nowrap">
-                        {formatBRL(row.tableTotal)}
+                      <td className="py-3 px-4 text-right font-mono tabular-nums text-[#6B7280] dark:text-[#A1A1AA] whitespace-nowrap">
+                        {formatBRL(row.grossConsumption)}
+                      </td>
+                      <td className="py-3 px-4 text-right font-mono font-bold tabular-nums whitespace-nowrap">
+                        <span className="text-[#1A1A1A] dark:text-[#F4F4F5]">
+                          {formatBRL(row.netPaidGmv)}
+                        </span>
+                        {row.birthdayDiscountAmount > 0 && (
+                          <span className="block text-[10px] font-semibold text-amber-700 dark:text-amber-400">
+                            -{formatBRL(row.birthdayDiscountAmount)} cortesia
+                          </span>
+                        )}
                       </td>
                       <td className="py-3 px-4 whitespace-nowrap">
                         <div className="flex flex-col items-start gap-1">
                           <span
-                            className={`font-medium ${
-                              row.hasPayment
+                            data-testid="bi-row-status-badge"
+                            className={`font-semibold ${
+                              row.statusCategory === 'settled'
                                 ? 'text-emerald-700 dark:text-emerald-400'
-                                : 'text-[#6B7280] dark:text-[#A1A1AA]'
+                                : row.statusCategory === 'partial'
+                                  ? 'text-amber-700 dark:text-amber-400'
+                                  : 'text-[#6B7280] dark:text-[#A1A1AA]'
                             }`}
                           >
-                            {row.paymentStatusLabel}
+                            {row.statusBadge}
                           </span>
+                          {row.hasPayment && (
+                            <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
+                              {row.closingTypeLabel} · {row.paymentMethodLabel}
+                            </span>
+                          )}
                           {row.birthdayCourtesyApplied && (
                             <span
                               data-testid="bi-birthday-courtesy-badge"

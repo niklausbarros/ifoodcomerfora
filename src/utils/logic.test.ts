@@ -50,6 +50,7 @@ import {
   canEditOrderItem,
   canModifyGuestInInviteModal,
   canSessionClaimGuest,
+  computeAct3PaymentCoherence,
   computeTablePaymentStatus,
   computeTableTransparencyAndBirthdayCheckout,
   DEFAULT_BIRTHDAY_MAX_CAP,
@@ -116,6 +117,7 @@ import {
 } from '../services/tableSync.ts';
 import {
   buildBiCsvContent,
+  classifyTableClosingBehavior,
   classifyTagSentiment,
   computeBiAnalytics,
   filterBiDetailRows,
@@ -2650,12 +2652,497 @@ test('27. Anti-fraud Birthday Host checkout, real-time transparency panel, Fireb
   assert.equal(bi.rows[0].birthdayCourtesyApplied, true);
 });
 
+test('28. State Coherence Refactoring (Acts 1-3) & Faithful BI Dashboard (closing behaviors, real financial mix, courtesies, coveredGuestIds & CSV)', () => {
+  const rest = RESTAURANTS.find((r) => r.birthdayFreeFor8) ?? RESTAURANTS[0];
 
+  // --- PART A: 3-person table with 1 zero-consumption guest (Camila R$ 0) ---
+  const guests3 = [
+    { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+    { id: 'guest-2', name: 'Emanuel', isHost: false, restrictions: [] },
+    { id: 'guest-3', name: 'Camila', isHost: false, restrictions: [] },
+  ];
+  const items3 = [
+    {
+      menuItemId: 10,
+      name: 'Bife Ancho',
+      category: 'Destaque' as const,
+      price: 120,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: 11,
+      name: 'Risoto',
+      category: 'Prato' as const,
+      price: 80,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'guest-2',
+      orderedByName: 'Emanuel',
+      sharedWithTable: false,
+    },
+  ];
+  const split3 = calculateTableSplit(items3, guests3);
+  const bdayInactive = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: false,
+    restaurantBirthdayEligible: true,
+    tableGuests: guests3,
+    split: split3,
+  });
 
+  // Before anyone pays:
+  const pay0 = computeTablePaymentStatus([], guests3, split3);
+  const trans0Host = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: guests3,
+    split: split3,
+    paymentStatus: pay0,
+    birthdaySummary: bdayInactive,
+    activeGuestId: 'host',
+  });
+  // Camila (R$ 0) is NEVER in pendingRows ("Faltam pagar")
+  assert.deepEqual(
+    trans0Host.pendingRows.map((p) => p.guestId),
+    ['host', 'guest-2']
+  );
 
+  // Rule 4a: Host sees group_choice_full (2 pending, nobody paid yet)
+  const cohHost0 = computeAct3PaymentCoherence({
+    tableGuests: guests3,
+    split: split3,
+    paymentStatus: pay0,
+    transparency: trans0Host,
+    birthdaySummary: bdayInactive,
+    lockedGuestId: 'host',
+  });
+  assert.equal(cohHost0.uiMode, 'group_choice_full');
+  assert.equal(cohHost0.myRemainingAmount, 120);
+  assert.equal(cohHost0.remainingTablePayableAmount, 200);
+  assert.equal(cohHost0.canUnlockRating, false);
 
+  // Rule 1: Camila (R$ 0) sees zero_consumption, rating unlocked, otherPendingTotal = 200
+  const cohCamila0 = computeAct3PaymentCoherence({
+    tableGuests: guests3,
+    split: split3,
+    paymentStatus: pay0,
+    transparency: trans0Host,
+    birthdaySummary: bdayInactive,
+    lockedGuestId: 'guest-3',
+  });
+  assert.equal(cohCamila0.uiMode, 'zero_consumption');
+  assert.equal(cohCamila0.myRemainingAmount, 0);
+  assert.equal(cohCamila0.canUnlockRating, true);
+  assert.equal(cohCamila0.otherPendingTotal, 200);
 
+  // After Host pays individual (R$ 120):
+  const hostIndivPay = {
+    id: 'pay-host-individual',
+    payerGuestId: 'host',
+    payerName: 'Você',
+    scope: 'individual' as const,
+    method: 'pix' as const,
+    amount: 120,
+    coveredGuestIds: ['host'],
+    paidAt: '2026-11-29T10:00:00.000Z',
+  };
+  const pay1 = computeTablePaymentStatus([hostIndivPay], guests3, split3);
+  const trans1Emanuel = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: guests3,
+    split: split3,
+    paymentStatus: pay1,
+    birthdaySummary: bdayInactive,
+    activeGuestId: 'guest-2',
+  });
+  // Rule 3: Emanuel is the LAST remaining payer -> last_remaining_payer (NO "Vou pagar a conta toda")
+  const cohEmanuel1 = computeAct3PaymentCoherence({
+    tableGuests: guests3,
+    split: split3,
+    paymentStatus: pay1,
+    transparency: trans1Emanuel,
+    birthdaySummary: bdayInactive,
+    lockedGuestId: 'guest-2',
+  });
+  assert.equal(cohEmanuel1.uiMode, 'last_remaining_payer');
+  assert.equal(cohEmanuel1.myRemainingAmount, 80);
+  assert.equal(cohEmanuel1.otherPendingPayers.length, 0);
 
+  // --- PART B: Rule 2 (Solo 1-person table) ---
+  const soloGuest = [{ id: 'host', name: 'Você', isHost: true, restrictions: [] }];
+  const soloItems = [items3[0]];
+  const soloSplit = calculateTableSplit(soloItems, soloGuest);
+  const soloPay0 = computeTablePaymentStatus([], soloGuest, soloSplit);
+  const soloTrans0 = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: soloGuest,
+    split: soloSplit,
+    paymentStatus: soloPay0,
+    birthdaySummary: calculateBirthdayBenefitSummary({
+      isBirthdayReservation: false,
+      restaurantBirthdayEligible: false,
+      tableGuests: soloGuest,
+      split: soloSplit,
+    }),
+    activeGuestId: 'host',
+  });
+  const cohSolo = computeAct3PaymentCoherence({
+    tableGuests: soloGuest,
+    split: soloSplit,
+    paymentStatus: soloPay0,
+    transparency: soloTrans0,
+    birthdaySummary: calculateBirthdayBenefitSummary({
+      isBirthdayReservation: false,
+      restaurantBirthdayEligible: false,
+      tableGuests: soloGuest,
+      split: soloSplit,
+    }),
+    lockedGuestId: 'host',
+  });
+  assert.equal(cohSolo.uiMode, 'solo_direct');
+  assert.equal(cohSolo.myRemainingAmount, 120);
 
+  // --- PART C: Rule 4b + Rule 5 (4-person table with 'remaining' + coveredGuestIds) ---
+  const guests4 = [
+    { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+    { id: 'g2', name: 'Lucas', isHost: false, restrictions: [] },
+    { id: 'g3', name: 'Mariana', isHost: false, restrictions: [] },
+    { id: 'g4', name: 'Pedro', isHost: false, restrictions: [] },
+  ];
+  const items4 = guests4.map((g, idx) => ({
+    menuItemId: 20 + idx,
+    name: `Prato ${g.name}`,
+    category: 'Prato' as const,
+    price: 100,
+    quantity: 1,
+    viaUpsellIA: false,
+    orderedByGuestId: g.id,
+    orderedByName: g.name,
+    sharedWithTable: false,
+  }));
+  const split4 = calculateTableSplit(items4, guests4);
+  const bday4 = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: false,
+    restaurantBirthdayEligible: false,
+    tableGuests: guests4,
+    split: split4,
+  });
 
+  // Lucas pays his own part (R$ 100)
+  const lucasPay = {
+    id: 'pay-g2-individual',
+    payerGuestId: 'g2',
+    payerName: 'Lucas',
+    scope: 'individual' as const,
+    method: 'pix' as const,
+    amount: 100,
+    coveredGuestIds: ['g2'],
+    paidAt: '2026-11-29T10:05:00.000Z',
+  };
+  const status4Partial = computeTablePaymentStatus([lucasPay], guests4, split4);
+  const trans4Mariana = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: guests4,
+    split: split4,
+    paymentStatus: status4Partial,
+    birthdaySummary: bday4,
+    activeGuestId: 'g3',
+  });
+  const cohMariana = computeAct3PaymentCoherence({
+    tableGuests: guests4,
+    split: split4,
+    paymentStatus: status4Partial,
+    transparency: trans4Mariana,
+    birthdaySummary: bday4,
+    lockedGuestId: 'g3',
+  });
+  // Rule 4b: Mariana sees group_choice_remaining with Host & Pedro remaining (R$ 300)
+  assert.equal(cohMariana.uiMode, 'group_choice_remaining');
+  assert.equal(cohMariana.remainingTablePayableAmount, 300);
 
+  // Mariana pays 'remaining' covering herself, Host and Pedro
+  const marianaRemainingPay = {
+    id: 'pay-g3-remaining',
+    payerGuestId: 'g3',
+    payerName: 'Mariana',
+    scope: 'remaining' as const,
+    method: 'credit_card' as const,
+    amount: 300,
+    cardLabel: 'Visa •••• 1111',
+    coveredGuestIds: ['g3', 'host', 'g4'],
+    paidAt: '2026-11-29T10:08:00.000Z',
+  };
+  const status4Settled = computeTablePaymentStatus(
+    [lucasPay, marianaRemainingPay],
+    guests4,
+    split4
+  );
+  assert.equal(status4Settled.isFullySettled, true);
+  const trans4Pedro = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: guests4,
+    split: split4,
+    paymentStatus: status4Settled,
+    birthdaySummary: bday4,
+    activeGuestId: 'g4',
+  });
+  // Rule 5: Pedro sees covered_by_other with rating unlocked and recordedPaidAmount = 0!
+  const cohPedro = computeAct3PaymentCoherence({
+    tableGuests: guests4,
+    split: split4,
+    paymentStatus: status4Settled,
+    transparency: trans4Pedro,
+    birthdaySummary: bday4,
+    lockedGuestId: 'g4',
+  });
+  assert.equal(cohPedro.uiMode, 'covered_by_other');
+  assert.equal(cohPedro.coveredByOtherPayment?.payerName, 'Mariana');
+  assert.equal(cohPedro.canUnlockRating, true);
+  assert.equal(cohPedro.isTableFullySettled, true);
+
+  const pedroCouponBasis = resolveGuestCouponBasis({
+    guestId: 'g4',
+    rating: 5,
+    individualShare: 100,
+    tableTotal: 400,
+    payFullTableSelected: false,
+    isCollaborative: true,
+    paymentStatus: status4Settled,
+  });
+  assert.equal(pedroCouponBasis.recordedPaidAmount, 0);
+  assert.equal(pedroCouponBasis.coveredByFullPayer?.payerName, 'Mariana');
+
+  // --- PART D: Firebase RTDB round-trip for all 6 scopes & coveredGuestIds + BI closing behaviors ---
+  assert.equal(
+    classifyTableClosingBehavior(1, [{ ...hostIndivPay, scope: 'solo' }]),
+    'solo'
+  );
+  assert.equal(
+    classifyTableClosingBehavior(4, [lucasPay, marianaRemainingPay]),
+    'mixed_remaining'
+  );
+  assert.equal(
+    classifyTableClosingBehavior(3, [{ ...hostIndivPay, scope: 'full' }]),
+    'full_single'
+  );
+  assert.equal(
+    classifyTableClosingBehavior(3, [hostIndivPay]),
+    'divided'
+  );
+
+  // Build 4 tables for BI verification:
+  // 1) Solo table (paid R$ 120 via Pix) -> 'solo', Quitado 100%
+  // 2) Mixed remaining table (paid R$ 100 Pix + R$ 300 Card = R$ 400) -> 'mixed_remaining', Quitado 100%
+  // 3) Partial table (Host paid R$ 120 Pix, Emanuel R$ 80 pending, Camila R$ 0 ignored) -> 'divided', Parcial (1/2 pagos)
+  // 4) Open table (no payment yet) -> Em aberto
+  // 5) Birthday 8/8 table (7 paid R$ 100 Pix = R$ 700, Host courtesy R$ 0 abatendo R$ 95) -> 'divided', Quitado 100%, Cortesia R$ 95
+  const makeBaseRes = (
+    code: string,
+    guests: typeof guests4,
+    isBday = false
+  ) => ({
+    code,
+    restaurantId: rest.id,
+    restaurantName: rest.name,
+    neighborhood: rest.neighborhood,
+    cuisine: rest.cuisine,
+    dateIso: '2026-11-29',
+    dateLabel: '29/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: guests.length,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: getBookingBenefitForRestaurant(rest, 'jantar'),
+    restrictions: [],
+    tableGuests: guests,
+    isBirthdayReservation: isBday,
+    birthdayMaxCap: isBday ? 120 : undefined,
+    birthdayHostName: isBday ? 'Aniversariante' : undefined,
+    createdAt: '2026-11-29T10:00:00.000Z',
+  });
+
+  const soloParsed = parseCloudTablePayload(
+    buildCloudTablePayload(
+      makeBaseRes('IFD-9101', soloGuest),
+      soloItems,
+      [],
+      [
+        {
+          id: 'pay-host-solo',
+          payerGuestId: 'host',
+          payerName: 'Você',
+          scope: 'solo',
+          method: 'pix',
+          amount: 120,
+          coveredGuestIds: ['host'],
+          paidAt: '2026-11-29T10:01:00.000Z',
+        },
+      ]
+    )
+  )!;
+  assert.equal(soloParsed.tablePayments[0].scope, 'solo');
+  assert.deepEqual(soloParsed.tablePayments[0].coveredGuestIds, ['host']);
+
+  const mixedParsed = parseCloudTablePayload(
+    buildCloudTablePayload(
+      makeBaseRes('IFD-9102', guests4),
+      items4,
+      [],
+      [lucasPay, marianaRemainingPay]
+    )
+  )!;
+  const parsedRemaining = mixedParsed.tablePayments.find(
+    (p) => p.scope === 'remaining'
+  );
+  assert.ok(parsedRemaining, 'remaining scope must survive RTDB round-trip');
+  assert.deepEqual(parsedRemaining?.coveredGuestIds, ['g3', 'host', 'g4']);
+
+  const partialParsed = parseCloudTablePayload(
+    buildCloudTablePayload(
+      makeBaseRes('IFD-9103', guests3),
+      items3,
+      [],
+      [hostIndivPay]
+    )
+  )!;
+
+  const openParsed = parseCloudTablePayload(
+    buildCloudTablePayload(makeBaseRes('IFD-9104', guests3), items3, [], [])
+  )!;
+
+  const guests8 = Array.from({ length: 8 }, (_, idx) => ({
+    id: idx === 0 ? 'host' : `g${idx + 1}`,
+    name: idx === 0 ? 'Aniversariante' : `Amigo ${idx}`,
+    isHost: idx === 0,
+    isBirthdayPerson: idx === 0,
+    restrictions: [],
+  }));
+  const items8 = [
+    {
+      menuItemId: 30,
+      name: 'Prato Aniversariante',
+      category: 'Destaque' as const,
+      price: 95,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Aniversariante',
+      sharedWithTable: false,
+    },
+    ...guests8.slice(1).map((g, idx) => ({
+      menuItemId: 31 + idx,
+      name: `Prato ${g.name}`,
+      category: 'Prato' as const,
+      price: 100,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: g.id,
+      orderedByName: g.name,
+      sharedWithTable: false,
+    })),
+  ];
+  const bdayPayments = [
+    ...guests8.slice(1).map((g, idx) => ({
+      id: `pay-${g.id}-individual`,
+      payerGuestId: g.id,
+      payerName: g.name,
+      scope: 'individual' as const,
+      method: 'pix' as const,
+      amount: 100,
+      coveredGuestIds: [g.id],
+      paidAt: `2026-11-29T10:1${idx}:00.000Z`,
+    })),
+    {
+      id: 'pay-host-birthday_courtesy',
+      payerGuestId: 'host',
+      payerName: 'Aniversariante',
+      scope: 'birthday_courtesy' as const,
+      method: 'birthday_courtesy' as const,
+      amount: 0,
+      cardLabel: 'Cortesia Aniversário',
+      coveredGuestIds: ['host'],
+      paidAt: '2026-11-29T10:25:00.000Z',
+    },
+  ];
+  const bdayParsed = parseCloudTablePayload(
+    buildCloudTablePayload(
+      makeBaseRes('IFD-9105', guests8, true),
+      items8,
+      [],
+      bdayPayments
+    )
+  )!;
+  assert.ok(
+    bdayParsed.tablePayments.some((p) => p.scope === 'birthday_courtesy'),
+    'birthday_courtesy scope must survive RTDB round-trip'
+  );
+
+  const bi = computeBiAnalytics(
+    [soloParsed, mixedParsed, partialParsed, openParsed, bdayParsed],
+    []
+  );
+
+  // KPI 1: GMV Líquido Pago = 120 + 400 + 120 + 0 + 700 = 1340; Cortesias = R$ 95 (1 mesa)
+  assert.equal(bi.kpis.gmvNetPaid, 1340);
+  assert.equal(bi.kpis.totalBirthdayCourtesiesAmount, 95);
+  assert.equal(bi.kpis.totalBirthdayCourtesiesCount, 1);
+
+  // Payment Mix (Financeiro Real): strictly Pix (1+1+1+7 = 10) vs Card (1), excluding R$ 0 birthday_courtesy
+  assert.equal(bi.paymentMix.totalPaymentsCount, 11);
+  assert.equal(
+    bi.paymentMix.byMethod.find((s) => s.key === 'pix')?.count,
+    10
+  );
+  assert.equal(
+    bi.paymentMix.byMethod.find((s) => s.key === 'credit_card')?.count,
+    1
+  );
+  assert.equal(bi.paymentMix.birthdayCourtesies.count, 1);
+  assert.equal(bi.paymentMix.birthdayCourtesies.amount, 95);
+
+  // Table Closing Behavior (mutually exclusive, 1 per paid table = 4 paid tables)
+  assert.equal(bi.paymentMix.totalClassifiedTablesCount, 4);
+  assert.equal(
+    bi.paymentMix.byTableClosing.find((s) => s.key === 'solo')?.count,
+    1
+  );
+  assert.equal(
+    bi.paymentMix.byTableClosing.find((s) => s.key === 'mixed_remaining')?.count,
+    1
+  );
+  assert.equal(
+    bi.paymentMix.byTableClosing.find((s) => s.key === 'divided')?.count,
+    2
+  );
+  assert.equal(
+    bi.paymentMix.byTableClosing.find((s) => s.key === 'full_single')?.count,
+    0
+  );
+  const sumPercents = bi.paymentMix.byTableClosing.reduce(
+    (s, x) => s + x.percent,
+    0
+  );
+  assert.equal(sumPercents, 100);
+
+  // Table row statuses
+  const rowSolo = bi.rows.find((r) => r.tableCode === 'IFD-9101')!;
+  const rowMixed = bi.rows.find((r) => r.tableCode === 'IFD-9102')!;
+  const rowPartial = bi.rows.find((r) => r.tableCode === 'IFD-9103')!;
+  const rowOpen = bi.rows.find((r) => r.tableCode === 'IFD-9104')!;
+  const rowBday = bi.rows.find((r) => r.tableCode === 'IFD-9105')!;
+  assert.equal(rowSolo.statusBadge, '🟢 Quitado 100%');
+  assert.equal(rowMixed.statusBadge, '🟢 Quitado 100%');
+  assert.equal(rowPartial.statusBadge, '🟡 Parcial (1/2 pagos)');
+  assert.equal(rowOpen.statusBadge, '⚪ Em aberto');
+  assert.equal(rowBday.statusBadge, '🟢 Quitado 100%');
+  assert.equal(rowBday.grossConsumption, 795);
+  assert.equal(rowBday.birthdayDiscountAmount, 95);
+  assert.equal(rowBday.netPaidGmv, 700);
+
+  // CSV columns check
+  const csv = buildBiCsvContent(bi.rows);
+  const header = csv.slice(1).split('\r\n')[0];
+  assert.ok(header.includes('Tipo_Fechamento_Mesa'));
+  assert.ok(header.includes('Consumo_Bruto'));
+  assert.ok(header.includes('Desconto_Aniversario'));
+  assert.ok(header.includes('GMV_Liquido_Pago'));
+  assert.ok(header.includes('Status_Pagamento'));
+});

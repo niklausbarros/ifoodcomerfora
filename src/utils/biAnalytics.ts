@@ -1,15 +1,32 @@
 import type { ParsedLiveTable } from '../services/tableSync.ts';
-import type { VisitHistoryRecord } from '../types/journey.ts';
+import type {
+  TablePaymentRecord,
+  VisitHistoryRecord,
+} from '../types/journey.ts';
 import {
   calculateBirthdayBenefitSummary,
   calculateCouponRule,
   calculateReturnEconomics,
   calculateTableSplit,
   computeTablePaymentStatus,
+  computeTableTransparencyAndBirthdayCheckout,
   getPaymentMethodLabel,
 } from './metrics.ts';
 
 export type BiTableFilter = 'all' | 'paid' | 'detractors';
+
+export type BiTableClosingType =
+  | 'divided'
+  | 'full_single'
+  | 'mixed_remaining'
+  | 'solo';
+
+export const BI_TABLE_CLOSING_LABELS: Record<BiTableClosingType, string> = {
+  divided: 'Conta Dividida (Individual)',
+  full_single: '1 Pagou a Mesa Toda',
+  mixed_remaining: 'Misto (Cobriu Restante)',
+  solo: 'Mesa Individual (Solo)',
+};
 
 export interface BiMixSlice {
   key: string;
@@ -49,11 +66,18 @@ export interface BiDetailRow {
   neighborhood: string;
   participantsCount: number;
   tableTotal: number;
+  grossConsumption: number;
+  birthdayDiscountAmount: number;
+  netPaidGmv: number;
   paidAmount: number;
   hasPayment: boolean;
+  statusCategory: 'settled' | 'partial' | 'open';
+  statusBadge: string;
   paymentStatusLabel: string;
   paymentMethodLabel: string;
   paymentScopeLabel: string;
+  closingType: BiTableClosingType | null;
+  closingTypeLabel: string;
   birthdayCourtesyApplied: boolean;
   evaluatorName: string;
   rating: number | null;
@@ -70,6 +94,10 @@ export interface BiDetailRow {
 export interface BiAnalyticsResult {
   kpis: {
     gmvTotal: number;
+    gmvNetPaid: number;
+    grossConsumptionTotal: number;
+    totalBirthdayCourtesiesAmount: number;
+    totalBirthdayCourtesiesCount: number;
     totalTablesCount: number;
     paidTablesCount: number;
     avgTicketPerTable: number;
@@ -88,8 +116,14 @@ export interface BiAnalyticsResult {
   paymentMix: {
     totalPaymentsCount: number;
     totalPaymentsAmount: number;
+    totalClassifiedTablesCount: number;
     byMethod: BiMixSlice[];
+    byTableClosing: BiMixSlice[];
     byScope: BiMixSlice[];
+    birthdayCourtesies: {
+      count: number;
+      amount: number;
+    };
   };
   marginLever: {
     totalCommandRevenue: number;
@@ -146,6 +180,33 @@ export function classifyTagSentiment(tag: string): 'positive' | 'alert' {
   return 'positive';
 }
 
+/**
+ * Classifies a paid table into 1 of 4 mutually exclusive closing behaviors:
+ * - 'solo': 1-person table (guestsCount <= 1 or scope === 'solo')
+ * - 'mixed_remaining': table with 'remaining' payment (or legacy mix of 'individual' + 'full')
+ * - 'full_single': 2+ person table closed with a single 'full' payment
+ * - 'divided': 2+ person table where payments were individual (including birthday_courtesy/excess)
+ */
+export function classifyTableClosingBehavior(
+  guestsCount: number,
+  payments: TablePaymentRecord[]
+): BiTableClosingType {
+  if (guestsCount <= 1 || payments.some((p) => p.scope === 'solo')) {
+    return 'solo';
+  }
+  const hasRemaining = payments.some((p) => p.scope === 'remaining');
+  const hasFull = payments.some((p) => p.scope === 'full');
+  const hasIndividual = payments.some((p) => p.scope === 'individual');
+
+  if (hasRemaining || (hasFull && hasIndividual)) {
+    return 'mixed_remaining';
+  }
+  if (hasFull) {
+    return 'full_single';
+  }
+  return 'divided';
+}
+
 function roundMoney(value: number): number {
   return Math.round((Number.isFinite(value) ? value : 0) * 100) / 100;
 }
@@ -170,6 +231,28 @@ function parseIsoOrFallbackMs(iso?: string, fallbackMs = 0): number {
   return fallbackMs;
 }
 
+function computeNormalizedSlicePercents(counts: number[]): number[] {
+  const total = counts.reduce((sum, c) => sum + c, 0);
+  if (total <= 0) return counts.map(() => 0);
+
+  const exact = counts.map((c) => (c / total) * 100);
+  const floors = exact.map((e) => Math.floor(e));
+  let remainder = 100 - floors.reduce((sum, f) => sum + f, 0);
+
+  const order = exact
+    .map((e, i) => ({ i, frac: e - Math.floor(e), count: counts[i] }))
+    .sort((a, b) => b.frac - a.frac || b.count - a.count || a.i - b.i);
+
+  for (const item of order) {
+    if (remainder <= 0) break;
+    if (item.count > 0) {
+      floors[item.i] += 1;
+      remainder -= 1;
+    }
+  }
+  return floors;
+}
+
 interface NormalizedReviewRecord {
   key: string;
   tableCode: string;
@@ -189,27 +272,40 @@ interface NormalizedReviewRecord {
 
 /**
  * Computes deduplicated real-time GMV, PLG, Sommelier margin lever, CRM ROI,
- * payment mix, experience thermometer, top rankings, and detail rows from
- * Firebase RTDB tables (`/mesas`) and visit history (`/historico`).
+ * payment mix (real financial Pix vs Card + mutually exclusive table closing behavior),
+ * birthday courtesies, experience thermometer, top rankings, and detail rows.
  */
 export function computeBiAnalytics(
   tables: ParsedLiveTable[],
   history: VisitHistoryRecord[]
 ): BiAnalyticsResult {
   let gmvTotal = 0;
+  let grossConsumptionTotal = 0;
+  let totalBirthdayCourtesiesAmount = 0;
+  let totalBirthdayCourtesiesCount = 0;
   let paidTablesCount = 0;
   let paidTablesParticipants = 0;
   let totalParticipants = 0;
 
-  // Payment mix accumulators (deduplicated per table)
+  // Real financial payment method accumulators (strictly credit_card | pix with amount > 0)
   let pixCount = 0;
   let pixAmount = 0;
   let cardCount = 0;
   let cardAmount = 0;
-  let individualCount = 0;
-  let individualAmount = 0;
-  let fullCount = 0;
-  let fullAmount = 0;
+
+  // Mutually exclusive table closing behavior accumulators (1 bucket per paid table)
+  const closingCounts: Record<BiTableClosingType, number> = {
+    divided: 0,
+    full_single: 0,
+    mixed_remaining: 0,
+    solo: 0,
+  };
+  const closingAmounts: Record<BiTableClosingType, number> = {
+    divided: 0,
+    full_single: 0,
+    mixed_remaining: 0,
+    solo: 0,
+  };
 
   // Sommelier Digital / high-margin lever accumulators
   let totalCommandRevenue = 0;
@@ -273,14 +369,46 @@ export function computeBiAnalytics(
       split,
       birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
     );
+    const transparency = computeTableTransparencyAndBirthdayCheckout({
+      tableGuests: table.guests,
+      split,
+      paymentStatus,
+      birthdaySummary,
+      activeGuestId: table.guests[0]?.id ?? 'host',
+      isBirthdayReservation: table.reservation.isBirthdayReservation,
+      birthdayHostName: table.reservation.birthdayHostName,
+    });
+
+    const grossConsumption = roundMoney(split.tableTotal);
     const itemsTotal = roundMoney(
       birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : split.tableTotal
     );
+
+    const isTableSettledByCoherence =
+      paymentStatus.isFullySettled ||
+      (table.tablePayments.length > 0 && transparency.pendingRows.length === 0);
+
     const birthdayCourtesyApplied =
-      table.tablePayments.some((p) => p.method === 'birthday_courtesy') ||
+      table.tablePayments.some(
+        (p) =>
+          p.method === 'birthday_courtesy' ||
+          p.scope === 'birthday_courtesy' ||
+          p.scope === 'birthday_excess'
+      ) ||
       (birthdaySummary.isGoalReached &&
         birthdaySummary.discountAmount > 0 &&
-        paymentStatus.isFullySettled);
+        isTableSettledByCoherence);
+
+    const birthdayDiscountAmount = birthdayCourtesyApplied
+      ? roundMoney(birthdaySummary.discountAmount)
+      : 0;
+
+    if (birthdayCourtesyApplied) {
+      totalBirthdayCourtesiesCount += 1;
+      totalBirthdayCourtesiesAmount = roundMoney(
+        totalBirthdayCourtesiesAmount + birthdayDiscountAmount
+      );
+    }
 
     // Sommelier & high-margin items from this table's comanda
     for (const item of table.tableItems) {
@@ -305,61 +433,55 @@ export function computeBiAnalytics(
     // Deduplicated payment calculation for this table (zero double-counting!)
     const hasConfirmedPayments = table.tablePayments.length > 0;
     let tableSettledAmount = 0;
-    const effectivePayments = [] as typeof table.tablePayments;
+    const effectivePayments: TablePaymentRecord[] = [];
 
     if (hasConfirmedPayments) {
       if (paymentStatus.fullPayment) {
         const fp = paymentStatus.fullPayment;
-        // Include only prior individual payments from other guests + the single full payment
         const priorIndivs = table.tablePayments.filter(
-          (p) => p.scope === 'individual' && p.payerGuestId !== fp.payerGuestId
+          (p) => p.scope !== 'full' && p.payerGuestId !== fp.payerGuestId
         );
-        const seenIndivPayers = new Set<string>();
+        const seenPayers = new Set<string>();
         for (const p of priorIndivs) {
-          if (seenIndivPayers.has(p.payerGuestId)) continue;
-          seenIndivPayers.add(p.payerGuestId);
+          if (seenPayers.has(p.payerGuestId)) continue;
+          seenPayers.add(p.payerGuestId);
           effectivePayments.push(p);
         }
         effectivePayments.push(fp);
-        const rawSum = effectivePayments.reduce((s, p) => s + p.amount, 0);
-        // Never double-count above real table total when items are present
-        tableSettledAmount =
-          itemsTotal > 0 ? roundMoney(Math.min(rawSum, itemsTotal)) : roundMoney(rawSum);
       } else {
-        const seenIndivPayers = new Set<string>();
+        const seenPayers = new Set<string>();
         for (const p of table.tablePayments) {
-          if (seenIndivPayers.has(p.payerGuestId)) continue;
-          seenIndivPayers.add(p.payerGuestId);
+          if (seenPayers.has(p.payerGuestId)) continue;
+          seenPayers.add(p.payerGuestId);
           effectivePayments.push(p);
         }
-        const rawSum = effectivePayments.reduce((s, p) => s + p.amount, 0);
-        tableSettledAmount =
-          itemsTotal > 0 ? roundMoney(Math.min(rawSum, itemsTotal)) : roundMoney(rawSum);
       }
 
+      const rawSum = effectivePayments.reduce(
+        (s, p) => s + Math.max(0, Number(p.amount) || 0),
+        0
+      );
+      tableSettledAmount =
+        itemsTotal > 0 ? roundMoney(Math.min(rawSum, itemsTotal)) : roundMoney(rawSum);
+
+      // Strictly count real financial transactions (credit_card | pix with amount > 0)
       for (const p of effectivePayments) {
-        if (p.method === 'birthday_courtesy') {
-          // Valid R$ 0,00 settlement — do not inflate GMV or credit card counts
-          continue;
-        }
-        if (p.method === 'pix') {
-          pixCount += 1;
-          pixAmount += p.amount;
-        } else {
-          cardCount += 1;
-          cardAmount += p.amount;
-        }
-        if (p.scope === 'full') {
-          fullCount += 1;
-          fullAmount += p.amount;
-        } else {
-          individualCount += 1;
-          individualAmount += p.amount;
+        if (
+          (p.method === 'pix' || p.method === 'credit_card') &&
+          p.amount > 0
+        ) {
+          if (p.method === 'pix') {
+            pixCount += 1;
+            pixAmount += p.amount;
+          } else {
+            cardCount += 1;
+            cardAmount += p.amount;
+          }
         }
       }
     }
 
-    // Real GMV contribution: confirmed payments if present, otherwise completed legacy table total (never double-counted!)
+    // Real GMV contribution: confirmed payments if present, otherwise completed legacy table total
     const isCompletedWithoutPayments =
       !hasConfirmedPayments && itemsTotal > 0 && table.tableReviews.length > 0;
     const countsAsPaidTable = hasConfirmedPayments || isCompletedWithoutPayments;
@@ -369,41 +491,64 @@ export function computeBiAnalytics(
         ? itemsTotal
         : 0;
 
+    let closingType: BiTableClosingType | null = null;
+    if (hasConfirmedPayments) {
+      closingType = classifyTableClosingBehavior(guestsCount, effectivePayments);
+      closingCounts[closingType] += 1;
+      closingAmounts[closingType] = roundMoney(
+        closingAmounts[closingType] + tableGmv
+      );
+    }
+
     if (countsAsPaidTable && tableGmv > 0) {
       gmvTotal += tableGmv;
+      grossConsumptionTotal += grossConsumption > 0 ? grossConsumption : tableGmv;
       paidTablesCount += 1;
       paidTablesParticipants += guestsCount;
     }
 
-    // Payment display status for table rows
-    let paymentStatusLabel = 'Aguardando pagamento';
-    let paymentMethodLabel = '—';
-    let paymentScopeLabel = '—';
+    // Coherent table status badge & method/closing labels
+    const realFinancialMethods = Array.from(
+      new Set(
+        effectivePayments
+          .filter((p) => (p.method === 'pix' || p.method === 'credit_card') && p.amount > 0)
+          .map((p) => getPaymentMethodLabel(p.method))
+      )
+    );
+    const allMethods = Array.from(
+      new Set(effectivePayments.map((p) => getPaymentMethodLabel(p.method)))
+    );
 
-    if (paymentStatus.fullPayment) {
-      const mLabel = getPaymentMethodLabel(paymentStatus.fullPayment.method);
-      paymentStatusLabel = `Quitada (${mLabel})`;
-      paymentMethodLabel = mLabel;
-      paymentScopeLabel = 'Conta toda';
-    } else if (paymentStatus.isFullySettled) {
-      const methods = Array.from(
-        new Set(effectivePayments.map((p) => getPaymentMethodLabel(p.method)))
-      );
-      paymentMethodLabel = methods.join(' + ') || 'Confirmado';
-      paymentStatusLabel = `Quitada (${paymentMethodLabel})`;
-      paymentScopeLabel = 'Individual';
-    } else if (paymentStatus.isPartiallyPaid) {
-      const methods = Array.from(
-        new Set(effectivePayments.map((p) => getPaymentMethodLabel(p.method)))
-      );
-      paymentMethodLabel = methods.join(' + ') || 'Parcial';
-      paymentStatusLabel = `Parcial (${paymentMethodLabel})`;
-      paymentScopeLabel = 'Individual';
+    let statusCategory: 'settled' | 'partial' | 'open' = 'open';
+    let statusBadge = '⚪ Em aberto';
+    let paymentStatusLabel = '⚪ Em aberto';
+    let paymentMethodLabel = '—';
+    let closingTypeLabel = closingType ? BI_TABLE_CLOSING_LABELS[closingType] : 'Em aberto';
+
+    if (isTableSettledByCoherence) {
+      statusCategory = 'settled';
+      statusBadge = '🟢 Quitado 100%';
+      paymentMethodLabel =
+        realFinancialMethods.join(' + ') || allMethods.join(' + ') || 'Confirmado';
+      paymentStatusLabel = `🟢 Quitado 100%`;
+    } else if (hasConfirmedPayments) {
+      statusCategory = 'partial';
+      const paidCnt = transparency.paidPayingGuestsCount;
+      const totalCnt = Math.max(paidCnt, transparency.payingGuestsCount);
+      statusBadge = `🟡 Parcial (${paidCnt}/${totalCnt} pagos)`;
+      paymentMethodLabel =
+        realFinancialMethods.join(' + ') || allMethods.join(' + ') || 'Parcial';
+      paymentStatusLabel = statusBadge;
     } else if (isCompletedWithoutPayments) {
-      paymentStatusLabel = 'Finalizada (legado)';
+      statusCategory = 'settled';
+      statusBadge = '🟢 Quitado 100%';
+      paymentStatusLabel = '🟢 Quitado 100%';
       paymentMethodLabel = 'Balcão/Legado';
-      paymentScopeLabel = guestsCount > 1 ? 'Mesa' : 'Individual';
+      closingType = guestsCount <= 1 ? 'solo' : 'divided';
+      closingTypeLabel = BI_TABLE_CLOSING_LABELS[closingType];
     }
+
+    const paymentScopeLabel = closingTypeLabel;
 
     // Aggregate restaurant & neighborhood metrics
     const restKey = table.restaurant.id || table.reservation.restaurantName;
@@ -476,11 +621,18 @@ export function computeBiAnalytics(
           neighborhood: hoodName,
           participantsCount: guestsCount,
           tableTotal: itemsTotal > 0 ? itemsTotal : tableGmv,
+          grossConsumption: grossConsumption > 0 ? grossConsumption : tableGmv,
+          birthdayDiscountAmount,
+          netPaidGmv: tableGmv,
           paidAmount: hasConfirmedPayments ? tableSettledAmount : rev.paidAmount,
           hasPayment: countsAsPaidTable,
+          statusCategory,
+          statusBadge,
           paymentStatusLabel,
           paymentMethodLabel,
           paymentScopeLabel,
+          closingType,
+          closingTypeLabel,
           birthdayCourtesyApplied,
           evaluatorName: rev.guestName,
           rating: rev.rating,
@@ -503,11 +655,18 @@ export function computeBiAnalytics(
         neighborhood: hoodName,
         participantsCount: guestsCount,
         tableTotal: itemsTotal > 0 ? itemsTotal : tableGmv,
+        grossConsumption: grossConsumption > 0 ? grossConsumption : tableGmv,
+        birthdayDiscountAmount,
+        netPaidGmv: tableGmv,
         paidAmount: tableSettledAmount,
         hasPayment: countsAsPaidTable,
+        statusCategory,
+        statusBadge,
         paymentStatusLabel,
         paymentMethodLabel,
         paymentScopeLabel,
+        closingType,
+        closingTypeLabel,
         birthdayCourtesyApplied,
         evaluatorName: '—',
         rating: null,
@@ -572,12 +731,12 @@ export function computeBiAnalytics(
       dateLabel: visit.date || formatDateTimeBr(createdMs),
     });
 
-    // If this table code wasn't in `/mesas` at all, count its real ticket once (no double-counting!)
     if (!seenTableCodes.has(codeUpper) && !orphanTableCodesCountedForGmv.has(codeUpper)) {
       orphanTableCodesCountedForGmv.add(codeUpper);
       totalParticipants += 1;
       if (visit.finalTicket > 0) {
         gmvTotal += visit.finalTicket;
+        grossConsumptionTotal += visit.finalTicket;
         paidTablesCount += 1;
         paidTablesParticipants += 1;
 
@@ -618,6 +777,8 @@ export function computeBiAnalytics(
       }
     }
 
+    const histPaid = visit.finalTicket > 0;
+    const histBadge = histPaid ? '🟢 Quitado 100%' : '⚪ Em aberto';
     rows.push({
       id: `hist-${visit.id}`,
       tableCode: code,
@@ -625,11 +786,18 @@ export function computeBiAnalytics(
       neighborhood: visit.neighborhood || 'São Paulo',
       participantsCount: 1,
       tableTotal: roundMoney(visit.finalTicket),
+      grossConsumption: roundMoney(visit.finalTicket),
+      birthdayDiscountAmount: 0,
+      netPaidGmv: roundMoney(visit.finalTicket),
       paidAmount: roundMoney(visit.finalTicket),
-      hasPayment: visit.finalTicket > 0,
-      paymentStatusLabel: visit.finalTicket > 0 ? 'Histórico finalizado' : 'Registrada',
+      hasPayment: histPaid,
+      statusCategory: histPaid ? 'settled' : 'open',
+      statusBadge: histBadge,
+      paymentStatusLabel: histBadge,
       paymentMethodLabel: 'Histórico',
-      paymentScopeLabel: 'Individual',
+      paymentScopeLabel: BI_TABLE_CLOSING_LABELS.solo,
+      closingType: histPaid ? 'solo' : null,
+      closingTypeLabel: histPaid ? BI_TABLE_CLOSING_LABELS.solo : 'Em aberto',
       birthdayCourtesyApplied: false,
       evaluatorName: visit.guestName || 'Você',
       rating: visit.rating,
@@ -648,6 +816,7 @@ export function computeBiAnalytics(
   const totalTablesCount =
     tables.length + orphanTableCodesCountedForGmv.size;
   const gmvRounded = roundMoney(gmvTotal);
+  const grossRounded = roundMoney(grossConsumptionTotal);
   const avgTicketPerTable =
     paidTablesCount > 0 ? roundMoney(gmvRounded / paidTablesCount) : 0;
   const avgTicketPerPerson =
@@ -714,11 +883,10 @@ export function computeBiAnalytics(
       ? Math.round((incRevRounded / maxCostRounded) * 10) / 10
       : 0;
 
-  // Payment mix slices
+  // Real financial payment method mix (Pix vs Cartão, strictly amount > 0)
   const totalPaymentsCount = pixCount + cardCount;
   const totalPaymentsAmount = roundMoney(pixAmount + cardAmount);
-  const calcMixPct = (part: number, whole: number) =>
-    whole > 0 ? Math.round((part / whole) * 100) : 0;
+  const methodPcts = computeNormalizedSlicePercents([pixCount, cardCount]);
 
   const byMethod: BiMixSlice[] = [
     {
@@ -726,7 +894,7 @@ export function computeBiAnalytics(
       label: 'Pix',
       count: pixCount,
       amount: roundMoney(pixAmount),
-      percent: calcMixPct(pixCount, totalPaymentsCount),
+      percent: methodPcts[0],
       color: '#10B981',
     },
     {
@@ -734,31 +902,36 @@ export function computeBiAnalytics(
       label: 'Cartão de Crédito',
       count: cardCount,
       amount: roundMoney(cardAmount),
-      percent: totalPaymentsCount > 0 ? 100 - calcMixPct(pixCount, totalPaymentsCount) : 0,
+      percent: methodPcts[1],
       color: '#EA1D2C',
     },
   ];
 
-  const scopeTotalCount = individualCount + fullCount;
-  const byScope: BiMixSlice[] = [
-    {
-      key: 'full',
-      label: 'Pagou a Conta Toda',
-      count: fullCount,
-      amount: roundMoney(fullAmount),
-      percent: calcMixPct(fullCount, scopeTotalCount),
-      color: '#EA1D2C',
-    },
-    {
-      key: 'individual',
-      label: 'Conta Individual',
-      count: individualCount,
-      amount: roundMoney(individualAmount),
-      percent:
-        scopeTotalCount > 0 ? 100 - calcMixPct(fullCount, scopeTotalCount) : 0,
-      color: '#3B82F6',
-    },
+  // Mutually exclusive 4-category table closing behavior (1 category per paid table)
+  const closingKeys: BiTableClosingType[] = [
+    'divided',
+    'full_single',
+    'mixed_remaining',
+    'solo',
   ];
+  const closingColors: Record<BiTableClosingType, string> = {
+    divided: '#3B82F6',
+    full_single: '#EA1D2C',
+    mixed_remaining: '#F59E0B',
+    solo: '#8B5CF6',
+  };
+  const closingCountList = closingKeys.map((k) => closingCounts[k]);
+  const totalClassifiedTablesCount = closingCountList.reduce((s, c) => s + c, 0);
+  const closingPcts = computeNormalizedSlicePercents(closingCountList);
+
+  const byTableClosing: BiMixSlice[] = closingKeys.map((key, idx) => ({
+    key,
+    label: BI_TABLE_CLOSING_LABELS[key],
+    count: closingCounts[key],
+    amount: roundMoney(closingAmounts[key]),
+    percent: closingPcts[idx],
+    color: closingColors[key],
+  }));
 
   // Sommelier margin lever
   const cmdTotalRounded = roundMoney(totalCommandRevenue);
@@ -854,6 +1027,10 @@ export function computeBiAnalytics(
   return {
     kpis: {
       gmvTotal: gmvRounded,
+      gmvNetPaid: gmvRounded,
+      grossConsumptionTotal: grossRounded,
+      totalBirthdayCourtesiesAmount: roundMoney(totalBirthdayCourtesiesAmount),
+      totalBirthdayCourtesiesCount,
       totalTablesCount,
       paidTablesCount,
       avgTicketPerTable,
@@ -872,8 +1049,14 @@ export function computeBiAnalytics(
     paymentMix: {
       totalPaymentsCount,
       totalPaymentsAmount,
+      totalClassifiedTablesCount,
       byMethod,
-      byScope,
+      byTableClosing,
+      byScope: byTableClosing,
+      birthdayCourtesies: {
+        count: totalBirthdayCourtesiesCount,
+        amount: roundMoney(totalBirthdayCourtesiesAmount),
+      },
     },
     marginLever: {
       totalCommandRevenue: cmdTotalRounded,
@@ -924,7 +1107,7 @@ function formatCsvDecimal(value: number): string {
 
 /**
  * Generates an Excel-friendly Portuguese CSV encoded with UTF-8 BOM (\uFEFF)
- * and semicolon (;) column separators so accents and columns open cleanly.
+ * and semicolon (;) column separators including closing behavior, gross/courtesy/net GMV, and status.
  */
 export function buildBiCsvContent(rows: BiDetailRow[]): string {
   const headers = [
@@ -932,11 +1115,12 @@ export function buildBiCsvContent(rows: BiDetailRow[]): string {
     'Restaurante',
     'Bairro',
     'Participantes',
-    'Total da Mesa (R$)',
-    'Valor Pago (R$)',
-    'Status Pagamento',
+    'Tipo_Fechamento_Mesa',
+    'Consumo_Bruto',
+    'Desconto_Aniversario',
+    'GMV_Liquido_Pago',
+    'Status_Pagamento',
     'Método Pagamento',
-    'Modalidade',
     'Avaliador',
     'Nota',
     'Classificação CRM',
@@ -964,11 +1148,12 @@ export function buildBiCsvContent(rows: BiDetailRow[]): string {
         row.restaurantName,
         row.neighborhood,
         row.participantsCount,
-        formatCsvDecimal(row.tableTotal),
-        formatCsvDecimal(row.paidAmount),
-        row.paymentStatusLabel,
+        row.closingTypeLabel,
+        formatCsvDecimal(row.grossConsumption),
+        formatCsvDecimal(row.birthdayDiscountAmount),
+        formatCsvDecimal(row.netPaidGmv),
+        row.statusBadge,
         row.paymentMethodLabel,
-        row.paymentScopeLabel,
         row.evaluatorName,
         row.rating !== null ? row.rating : '—',
         crmLabel,

@@ -45,6 +45,15 @@ const VALID_CATEGORIES = new Set<MenuCategory>([
   'Bebida',
 ]);
 
+const VALID_PAYMENT_SCOPES = new Set<TablePaymentScope>([
+  'solo',
+  'individual',
+  'full',
+  'remaining',
+  'birthday_courtesy',
+  'birthday_excess',
+]);
+
 export interface CloudGuestRecord {
   id: string;
   name: string;
@@ -199,7 +208,15 @@ export function buildCloudTablePayload(
   const paymentsMap: Record<string, TablePaymentRecord> = {};
   for (const payment of tablePayments) {
     const key = sanitizeRtdbKey(payment.id);
-    paymentsMap[key] = { ...payment };
+    const coveredGuestIds = Array.isArray(payment.coveredGuestIds)
+      ? payment.coveredGuestIds
+          .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+          .map((id) => id.trim())
+      : undefined;
+    paymentsMap[key] = {
+      ...payment,
+      ...(coveredGuestIds && coveredGuestIds.length > 0 ? { coveredGuestIds } : {}),
+    };
   }
 
   const birthdayOptInsMap: Record<string, BirthdayCrmOptIn> = {};
@@ -544,8 +561,12 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
       (typeof pay.payerName === 'string' && pay.payerName.trim()) ||
       (owner ? getGuestDisplayLabel(owner, ownerIdx) : 'Participante');
 
-    const scope: TablePaymentScope =
-      pay.scope === 'full' ? 'full' : 'individual';
+    const rawScope = typeof pay.scope === 'string' ? pay.scope.trim() : '';
+    const scope: TablePaymentScope = VALID_PAYMENT_SCOPES.has(
+      rawScope as TablePaymentScope
+    )
+      ? (rawScope as TablePaymentScope)
+      : 'individual';
     const method: TablePaymentMethod =
       pay.method === 'birthday_courtesy'
         ? 'birthday_courtesy'
@@ -553,6 +574,18 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
           ? 'credit_card'
           : 'pix';
     const amount = Math.max(0, Number(pay.amount) || 0);
+    const coveredGuestIds = Array.isArray(pay.coveredGuestIds)
+      ? Array.from(
+          new Set(
+            pay.coveredGuestIds
+              .filter(
+                (gid): gid is string =>
+                  typeof gid === 'string' && gid.trim().length > 0
+              )
+              .map((gid) => gid.trim())
+          )
+        )
+      : undefined;
     const cardLabel =
       typeof pay.cardLabel === 'string' && pay.cardLabel.trim()
         ? pay.cardLabel.trim()
@@ -569,6 +602,9 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
       scope,
       method,
       amount: Number(amount.toFixed(2)),
+      ...(coveredGuestIds && coveredGuestIds.length > 0
+        ? { coveredGuestIds }
+        : {}),
       ...(cardLabel ? { cardLabel } : {}),
       paidAt,
     });
@@ -672,7 +708,7 @@ export function computeTableSyncSignature(
   const pSig = [...tablePayments]
     .map(
       (p) =>
-        `${p.id}:${p.payerGuestId}:${p.payerName}:${p.scope}:${p.method}:${p.amount}:${p.cardLabel ?? ''}:${p.paidAt}`
+        `${p.id}:${p.payerGuestId}:${p.payerName}:${p.scope}:${p.method}:${p.amount}:${(p.coveredGuestIds ?? []).join(',')}:${p.cardLabel ?? ''}:${p.paidAt}`
     )
     .sort()
     .join('|');
@@ -882,6 +918,18 @@ export async function syncAddTablePayment(
   const safePaymentId = sanitizeRtdbKey(payment.id);
   if (!safeCode || !safePaymentId || typeof fetch !== 'function') return false;
   try {
+    const coveredGuestIds = Array.isArray(payment.coveredGuestIds)
+      ? Array.from(
+          new Set(
+            payment.coveredGuestIds
+              .filter(
+                (gid): gid is string =>
+                  typeof gid === 'string' && gid.trim().length > 0
+              )
+              .map((gid) => gid.trim())
+          )
+        )
+      : undefined;
     const payload: TablePaymentRecord = {
       id: payment.id,
       payerGuestId: payment.payerGuestId,
@@ -889,6 +937,9 @@ export async function syncAddTablePayment(
       scope: payment.scope,
       method: payment.method,
       amount: Number((Number(payment.amount) || 0).toFixed(2)),
+      ...(coveredGuestIds && coveredGuestIds.length > 0
+        ? { coveredGuestIds }
+        : {}),
       ...(payment.cardLabel ? { cardLabel: payment.cardLabel } : {}),
       paidAt: payment.paidAt || new Date().toISOString(),
     };

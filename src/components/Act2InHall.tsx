@@ -41,6 +41,8 @@ import {
   calculateOrderMetrics,
   calculateTableSplit,
   canEditOrderItem,
+  computeTablePaymentStatus,
+  computeTableTransparencyAndBirthdayCheckout,
   formatBRL,
   getDisplayGuestInitials,
   getDisplayGuestName,
@@ -319,10 +321,46 @@ export function Act2InHall({
     return labels;
   };
 
-  const fullPayment = useMemo(
-    () => tablePayments.find((p) => p.scope === 'full') ?? null,
-    [tablePayments]
+  const paymentStatus = useMemo(
+    () =>
+      computeTablePaymentStatus(
+        tablePayments,
+        tableGuests,
+        split,
+        birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
+      ),
+    [
+      tablePayments,
+      tableGuests,
+      split,
+      birthdaySummary.isGoalReached,
+      birthdaySummary.netTableTotal,
+    ]
   );
+
+  const transparency = useMemo(
+    () =>
+      computeTableTransparencyAndBirthdayCheckout({
+        tableGuests,
+        split,
+        paymentStatus,
+        birthdaySummary,
+        activeGuestId: activeGuest.id,
+        isBirthdayReservation: reservation.isBirthdayReservation,
+        birthdayHostName: reservation.birthdayHostName,
+      }),
+    [
+      tableGuests,
+      split,
+      paymentStatus,
+      birthdaySummary,
+      activeGuest.id,
+      reservation.isBirthdayReservation,
+      reservation.birthdayHostName,
+    ]
+  );
+
+  const fullPayment = paymentStatus.fullPayment;
   const fullPaymentPayerDisplayName = fullPayment
     ? getDisplayGuestNameById(
         tableGuests,
@@ -332,7 +370,13 @@ export function Act2InHall({
         { short: true }
       )
     : '';
-  const isTablePaidLocked = Boolean(fullPayment);
+  const isComandaEmpty = split.tableTotal <= 0 || metrics.totalItems === 0;
+  const isTableFullySettled =
+    paymentStatus.isFullySettled ||
+    (tablePayments.length > 0 && transparency.pendingRows.length === 0);
+  const isTablePaidLocked = isTableFullySettled;
+  const hasPartialPayment =
+    paymentStatus.paidGuestIds.length > 0 && !isTableFullySettled;
 
   const handleQuickShareBirthdayLink = () => {
     const url = buildTableInviteLink(reservation, orderItems);
@@ -596,8 +640,9 @@ export function Act2InHall({
             <button
               type="button"
               data-testid="go-to-payment-btn"
+              disabled={isComandaEmpty && tablePayments.length === 0}
               onClick={onProceedToCheckout}
-              className="w-full h-12 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              className="w-full h-12 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-45 disabled:cursor-not-allowed text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
               <CreditCard className="w-4 h-4" aria-hidden="true" />
               <span>Ir para o pagamento</span>
@@ -657,8 +702,8 @@ export function Act2InHall({
       aria-label="No Salão e Cardápio da Mesa"
       className="flex flex-col min-h-full"
     >
-      {/* Fixed/Sticky Top Banner when Host or another guest already paid the full table */}
-      {fullPayment && (
+      {/* Fixed/Sticky Top Banner when the table is 100% settled */}
+      {isTablePaidLocked && (
         <div
           role="status"
           data-testid="act2-table-paid-banner"
@@ -671,10 +716,14 @@ export function Act2InHall({
             />
             <div className="min-w-0 flex-1">
               <p className="font-display text-sm font-bold text-emerald-900 dark:text-emerald-100 leading-snug">
-                A conta da mesa já foi paga por {fullPaymentPayerDisplayName}!
+                {fullPayment
+                  ? `A conta da mesa já foi paga por ${fullPaymentPayerDisplayName}!`
+                  : 'A conta da mesa está 100% paga!'}
               </p>
               <p className="text-xs text-emerald-800 dark:text-emerald-300 mt-0.5 tabular-nums">
-                {formatBRL(fullPayment.amount)} via {getPaymentMethodLabel(fullPayment.method)} · Novos itens bloqueados na comanda.
+                {fullPayment
+                  ? `${formatBRL(fullPayment.amount)} via ${getPaymentMethodLabel(fullPayment.method)} · Novos itens bloqueados na comanda.`
+                  : `${formatBRL(paymentStatus.totalPaidAmount || split.tableTotal)} quitados · Novos itens bloqueados na comanda.`}
               </p>
             </div>
           </div>
@@ -954,6 +1003,22 @@ export function Act2InHall({
             </span>
           </div>
 
+          {isCollaborative && hasPartialPayment && (
+            <div
+              role="status"
+              data-testid="act2-shared-blocked-warning"
+              className="px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 flex items-start gap-2 text-xs text-amber-900 dark:text-amber-200 leading-snug"
+            >
+              <AlertTriangle
+                className="w-4 h-4 shrink-0 mt-0.5 text-amber-600 dark:text-amber-400"
+                aria-hidden="true"
+              />
+              <span>
+                Divisão geral bloqueada porque um participante já pagou — adicione itens apenas na sua comanda individual
+              </span>
+            </div>
+          )}
+
           {/* Quick In-Menu Search */}
           <div className="relative">
             <Search
@@ -1094,13 +1159,23 @@ export function Act2InHall({
                         {isShareFriendly && !isTablePaidLocked && (
                           <button
                             type="button"
+                            disabled={hasPartialPayment}
                             onClick={() => onAddItem(item, false, true)}
                             data-testid={`share-item-btn-${item.id}`}
+                            title={
+                              hasPartialPayment
+                                ? 'Divisão geral bloqueada porque um participante já pagou'
+                                : undefined
+                            }
                             aria-label={`Pedir ${item.name} para dividir com a mesa`}
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#EA1D2C] hover:underline cursor-pointer"
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#EA1D2C] hover:underline disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline cursor-pointer"
                           >
                             <Users className="w-3 h-3" aria-hidden="true" />
-                            <span>Dividir com a mesa</span>
+                            <span>
+                              {hasPartialPayment
+                                ? 'Divisão bloqueada'
+                                : 'Dividir com a mesa'}
+                            </span>
                           </button>
                         )}
                       </div>
@@ -1205,6 +1280,12 @@ export function Act2InHall({
                 </span>
               </div>
 
+              {hasPartialPayment && (
+                <p className="text-[11px] font-medium text-amber-800 dark:text-amber-300 bg-amber-50/90 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 rounded-lg px-2.5 py-1.5">
+                  Divisão geral bloqueada porque um participante já pagou — adicione itens apenas na sua comanda individual
+                </p>
+              )}
+
               <ul className="space-y-2">
                 {orderItems.map((orderItem, index) => {
                   const isOwnItem = canEditOrderItem(orderItem, activeGuest.id);
@@ -1274,9 +1355,10 @@ export function Act2InHall({
                             </div>
                             <button
                               type="button"
+                              disabled={hasPartialPayment}
                               data-testid={`comanda-share-toggle-${index}`}
                               onClick={() => onToggleShareItem(index)}
-                              className="text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#EA1D2C] underline cursor-pointer whitespace-nowrap px-0.5"
+                              className="text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#EA1D2C] disabled:opacity-40 disabled:cursor-not-allowed disabled:no-underline underline cursor-pointer whitespace-nowrap px-0.5"
                             >
                               {orderItem.sharedWithTable ? 'Individual' : 'Dividir'}
                             </button>
@@ -1412,7 +1494,7 @@ export function Act2InHall({
                 isTablePaidLocked ? 'act2-rate-btn' : 'confirm-send-order-btn'
               }
               disabled={
-                (!isTablePaidLocked && metrics.totalItems === 0) ||
+                (!isTablePaidLocked && isComandaEmpty) ||
                 isSendingOrder
               }
               onClick={
@@ -1428,7 +1510,7 @@ export function Act2InHall({
             >
               <span>
                 {isTablePaidLocked
-                  ? 'Avaliar e cupom'
+                  ? 'Mesa paga ✓ • Ver avaliação e cupom'
                   : isSendingOrder
                     ? 'Enviando...'
                     : 'Confirmar / Enviar pedido'}
@@ -1436,6 +1518,14 @@ export function Act2InHall({
               <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
             </button>
           </div>
+          {!isTablePaidLocked && isComandaEmpty && (
+            <p
+              data-testid="act2-empty-comanda-hint"
+              className="px-3.5 pb-2.5 -mt-1 text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA]"
+            >
+              Adicione pelo menos 1 item para fechar a conta
+            </p>
+          )}
         </div>
       </div>
 

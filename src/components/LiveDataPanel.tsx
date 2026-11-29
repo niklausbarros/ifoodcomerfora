@@ -36,6 +36,7 @@ import {
   calculateTableEconomicsSummary,
   calculateTableSplit,
   computeTablePaymentStatus,
+  computeTableTransparencyAndBirthdayCheckout,
   formatBRL,
   getPaymentMethodLabel,
 } from '../utils/metrics.ts';
@@ -125,6 +126,29 @@ export function LiveDataPanel({
       ),
     [tablePayments, tableGuests, fullSplit, birthdaySummary.isGoalReached, birthdaySummary.netTableTotal]
   );
+  const transparency = useMemo(
+    () =>
+      computeTableTransparencyAndBirthdayCheckout({
+        tableGuests,
+        split: fullSplit,
+        paymentStatus,
+        birthdaySummary,
+        activeGuestId: tableGuests[0]?.id ?? 'host',
+        isBirthdayReservation: reservation?.isBirthdayReservation,
+        birthdayHostName: reservation?.birthdayHostName,
+      }),
+    [
+      tableGuests,
+      fullSplit,
+      paymentStatus,
+      birthdaySummary,
+      reservation?.isBirthdayReservation,
+      reservation?.birthdayHostName,
+    ]
+  );
+  const isTableSettled =
+    paymentStatus.isFullySettled ||
+    (tablePayments.length > 0 && transparency.pendingRows.length === 0);
   const realTableTotal = birthdaySummary.isGoalReached
     ? birthdaySummary.netTableTotal
     : split
@@ -297,41 +321,53 @@ export function LiveDataPanel({
               <div
                 data-testid="panel-live-payment-status"
                 className={`mt-2 px-3 py-2 rounded-xl border text-[11px] font-semibold leading-snug tabular-nums ${
-                  paymentStatus.isFullySettled
+                  isTableSettled
                     ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
-                    : paymentStatus.isPartiallyPaid
+                    : paymentStatus.hasAnyPayment
                       ? 'border-amber-200 dark:border-amber-900/60 bg-amber-50/80 dark:bg-amber-950/30 text-amber-900 dark:text-amber-300'
                       : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#6B7280] dark:text-[#A1A1AA]'
                 }`}
               >
-                {paymentStatus.fullPayment ? (
+                {isTableSettled ? (
+                  paymentStatus.fullPayment ? (
+                    <span>
+                      🟢 Quitado 100% · {paymentStatus.fullPayment.payerName} (Conta toda via{' '}
+                      {getPaymentMethodLabel(paymentStatus.fullPayment.method)} ·{' '}
+                      {formatBRL(paymentStatus.fullPayment.amount)})
+                    </span>
+                  ) : (
+                    <span>
+                      🟢 Quitado 100% ·{' '}
+                      {formatBRL(paymentStatus.totalPaidAmount || realTableTotal)} liquidados
+                    </span>
+                  )
+                ) : paymentStatus.hasAnyPayment ? (
                   <span>
-                    ✅ Conta total quitada por {paymentStatus.fullPayment.payerName} via{' '}
-                    {getPaymentMethodLabel(paymentStatus.fullPayment.method)} (
-                    {formatBRL(paymentStatus.fullPayment.amount)})
-                  </span>
-                ) : paymentStatus.isFullySettled ? (
-                  <span>
-                    ✅ Conta total quitada ({paymentStatus.guestStatuses.length}/
-                    {paymentStatus.guestStatuses.length} participantes pagos ·{' '}
-                    {formatBRL(realTableTotal)})
-                  </span>
-                ) : paymentStatus.isPartiallyPaid ? (
-                  <span>
-                    🟡 Pagamento parcial:{' '}
+                    🟡 Parcial ({transparency.paidPayingGuestsCount}/
+                    {Math.max(
+                      transparency.paidPayingGuestsCount,
+                      transparency.payingGuestsCount
+                    )}{' '}
+                    pagos):{' '}
                     {paymentStatus.guestStatuses
+                      .filter((g) => g.shareAmount > 0 || g.paid)
                       .map((g) => `${g.name} (${g.paid ? 'Pago' : 'Pendente'})`)
                       .join(' • ')}
                   </span>
                 ) : (
                   <span>
-                    ⏳ Aguardando pagamento ({formatBRL(realTableTotal)})
+                    ⚪ Em aberto ({formatBRL(realTableTotal)})
                   </span>
                 )}
-                {(tablePayments.some((p) => p.method === 'birthday_courtesy') ||
+                {(tablePayments.some(
+                  (p) =>
+                    p.method === 'birthday_courtesy' ||
+                    p.scope === 'birthday_courtesy' ||
+                    p.scope === 'birthday_excess'
+                ) ||
                   (birthdaySummary.isGoalReached &&
                     birthdaySummary.discountAmount > 0 &&
-                    paymentStatus.isFullySettled)) && (
+                    isTableSettled)) && (
                   <div
                     data-testid="panel-birthday-courtesy-applied-badge"
                     className="mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-100 dark:bg-amber-950/70 border border-amber-300/80 dark:border-amber-800/80 text-[10px] font-bold text-amber-950 dark:text-amber-200"
@@ -705,11 +741,20 @@ export function LiveDataPanel({
                         Gasto
                       </span>
                       <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
-                        {review.paidAmount === 0 &&
-                        paymentStatus.fullPayment &&
-                        paymentStatus.fullPayment.payerGuestId !== review.guestId
-                          ? `Pago por ${paymentStatus.fullPayment.payerName}`
-                          : formatBRL(review.paidAmount)}
+                        {(() => {
+                          const coveredBy =
+                            paymentStatus.coveredByOtherPaymentByGuestId[
+                              review.guestId
+                            ] ??
+                            (paymentStatus.fullPayment &&
+                            paymentStatus.fullPayment.payerGuestId !==
+                              review.guestId
+                              ? paymentStatus.fullPayment
+                              : null);
+                          return review.paidAmount === 0 && coveredBy
+                            ? `Pago por ${coveredBy.payerName}`
+                            : formatBRL(review.paidAmount);
+                        })()}
                       </strong>
                     </div>
                     <div>

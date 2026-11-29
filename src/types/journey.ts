@@ -237,7 +237,13 @@ export interface TableReview {
   createdAt: string;
 }
 
-export type TablePaymentScope = 'full' | 'individual';
+export type TablePaymentScope =
+  | 'solo'
+  | 'individual'
+  | 'full'
+  | 'remaining'
+  | 'birthday_courtesy'
+  | 'birthday_excess';
 
 export type TablePaymentMethod = 'credit_card' | 'pix' | 'birthday_courtesy';
 
@@ -248,6 +254,7 @@ export interface TablePaymentRecord {
   scope: TablePaymentScope;
   method: TablePaymentMethod;
   amount: number;
+  coveredGuestIds?: string[];
   cardLabel?: string;
   paidAt: string;
 }
