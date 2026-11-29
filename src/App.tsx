@@ -11,8 +11,10 @@ import { Act1Discovery } from './components/Act1Discovery.tsx';
 import { Act2InHall } from './components/Act2InHall.tsx';
 import { Act3PostVisit } from './components/Act3PostVisit.tsx';
 import { LiveDataPanel } from './components/LiveDataPanel.tsx';
+import { BiExecutiveDashboard } from './components/BiExecutiveDashboard.tsx';
 import { GuestWelcomeModal } from './components/GuestWelcomeModal.tsx';
 import type { ReservationDraftResult } from './components/ReservationModal.tsx';
+import { getRestaurantById } from './data/mockData.ts';
 import {
   requestCrmCampaign,
   requestSommelierPairing,
@@ -42,6 +44,7 @@ import {
   buildInitialTableGuests,
   calculateOrderMetrics,
   calculateTableSplit,
+  canEditOrderItem,
   computeTablePaymentStatus,
   generateReservationCode,
   getCircadianModeFromHour,
@@ -55,9 +58,13 @@ import {
 } from './utils/companionExtractor.ts';
 import {
   clearAllPersistedData,
+  clearSessionGuestLock,
   loadJourneyState,
+  loadSessionGuestLock,
   resetCurrentJourneyOnly,
   saveJourneyState,
+  saveSessionGuestLock,
+  type LockedSessionIdentity,
 } from './utils/storage.ts';
 import {
   buildTableInvitePayloadFromState,
@@ -94,7 +101,34 @@ function clearMesaQueryParam(): void {
   if (typeof window === 'undefined' || !window.history) return;
   const params = new URLSearchParams(window.location.search);
   if (params.has('mesa') || params.has('code')) {
-    window.history.replaceState({}, '', window.location.pathname);
+    params.delete('mesa');
+    params.delete('code');
+    const qs = params.toString();
+    window.history.replaceState(
+      {},
+      '',
+      qs ? `${window.location.pathname}?${qs}` : window.location.pathname
+    );
+  }
+}
+
+function readIsBiViewFromUrl(): boolean {
+  if (typeof window === 'undefined') return false;
+  const params = new URLSearchParams(window.location.search);
+  return params.get('view')?.trim().toLowerCase() === 'bi';
+}
+
+function clearBiViewQueryParam(): void {
+  if (typeof window === 'undefined' || !window.history) return;
+  const params = new URLSearchParams(window.location.search);
+  if (params.has('view')) {
+    params.delete('view');
+    const qs = params.toString();
+    window.history.replaceState(
+      {},
+      '',
+      qs ? `${window.location.pathname}?${qs}` : window.location.pathname
+    );
   }
 }
 
@@ -104,10 +138,51 @@ export default function App() {
     getCircadianModeFromHour(new Date().getHours())
   );
 
-  // Journey state hydrated from localStorage
-  const [journey, setJourney] = useState<PersistedJourneyState>(() =>
-    loadJourneyState()
-  );
+  // Journey state hydrated from localStorage + per-tab sessionStorage identity lock
+  const [journey, setJourney] = useState<PersistedJourneyState>(() => {
+    const initial = loadJourneyState();
+    if (typeof window !== 'undefined' && initial.reservation) {
+      const params = new URLSearchParams(window.location.search);
+      if (!params.has('code') && !params.has('mesa')) {
+        const savedLock = loadSessionGuestLock(initial.reservation.code);
+        if (
+          savedLock &&
+          initial.reservation.tableGuests.some((g) => g.id === savedLock.guestId)
+        ) {
+          return {
+            ...initial,
+            activeGuestId: savedLock.guestId,
+          };
+        }
+      }
+    }
+    return initial;
+  });
+
+  // Strict per-tab identity lock persisted in sessionStorage (`ifood_session_guest_${code}`)
+  const [sessionLock, setSessionLock] = useState<LockedSessionIdentity | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const params = new URLSearchParams(window.location.search);
+    if (params.has('code') || params.has('mesa')) {
+      return null;
+    }
+    const initial = loadJourneyState();
+    if (!initial.reservation) return null;
+    const existing = loadSessionGuestLock(initial.reservation.code);
+    if (
+      existing &&
+      initial.reservation.tableGuests.some((g) => g.id === existing.guestId)
+    ) {
+      return existing;
+    }
+    const hostGuest = initial.reservation.tableGuests.find((g) => g.isHost);
+    const defaultHostLock: LockedSessionIdentity = {
+      guestId: hostGuest?.id ?? 'host',
+      isHost: true,
+    };
+    saveSessionGuestLock(initial.reservation.code, defaultHostLock);
+    return defaultHostLock;
+  });
 
   // Transient UI states
   const [isSearching, setIsSearching] = useState(false);
@@ -120,6 +195,9 @@ export default function App() {
   const [isGeneratingCampaign, setIsGeneratingCampaign] = useState(false);
   const [isProcessingPayment, setIsProcessingPayment] = useState(false);
   const [mobileDrawerOpen, setMobileDrawerOpen] = useState(false);
+  const [isBiViewOpen, setIsBiViewOpen] = useState<boolean>(() =>
+    readIsBiViewFromUrl()
+  );
   // Desktop right panel visibility: starts open on normal desktop visits, starts minimized on invite links (?code= or ?mesa=)
   const [isDataPanelOpen, setIsDataPanelOpen] = useState<boolean>(() => {
     if (typeof window === 'undefined') return true;
@@ -159,6 +237,8 @@ export default function App() {
   const shouldBroadcastSyncRef = useRef(false);
   const journeyRef = useRef<PersistedJourneyState>(journey);
   journeyRef.current = journey;
+  const sessionLockRef = useRef<LockedSessionIdentity | null>(sessionLock);
+  sessionLockRef.current = sessionLock;
   const pendingCloudWritesRef = useRef(0);
   const lastLocalMutationSeqRef = useRef(0);
   const clearedHistoryBeforeMsRef = useRef(0);
@@ -221,6 +301,17 @@ export default function App() {
           setCloudSyncStatus('cloud');
           lastSommelierKeyRef.current = '';
           shouldBroadcastSyncRef.current = false;
+
+          const tableCode = cloudRes.table.reservation.code;
+          const existingLock = loadSessionGuestLock(tableCode);
+          const validExistingGuestLock =
+            existingLock &&
+            !existingLock.isHost &&
+            cloudRes.table.guests.some((g) => g.id === existingLock.guestId)
+              ? existingLock
+              : null;
+
+          setSessionLock(validExistingGuestLock);
           setJourney((prev) => ({
             ...prev,
             reservation: cloudRes.table!.reservation,
@@ -228,13 +319,17 @@ export default function App() {
             tableReviews: cloudRes.table!.tableReviews,
             tablePayments: cloudRes.table!.tablePayments,
             activeAct: 2,
-            activeGuestId: cloudRes.table!.guests[0]?.id ?? 'host',
+            activeGuestId:
+              validExistingGuestLock?.guestId ??
+              cloudRes.table!.guests.find((g) => !g.isHost)?.id ??
+              cloudRes.table!.guests[0]?.id ??
+              'host',
             payFullTable: false,
             sommelierRecommendation: null,
             lastCampaign: null,
           }));
           setSommelierSheetOpen(false);
-          setWelcomeModalOpen(true);
+          setWelcomeModalOpen(!validExistingGuestLock);
           clearMesaQueryParam();
           return;
         }
@@ -275,9 +370,17 @@ export default function App() {
       };
 
       const mergedPayments = liveSnapshot?.tablePayments ?? [];
+      const existingLock = loadSessionGuestLock(finalReservation.code);
+      const validExistingGuestLock =
+        existingLock &&
+        !existingLock.isHost &&
+        mergedGuests.some((g) => g.id === existingLock.guestId)
+          ? existingLock
+          : null;
 
       lastSommelierKeyRef.current = '';
       shouldBroadcastSyncRef.current = false;
+      setSessionLock(validExistingGuestLock);
       setJourney((prev) => ({
         ...prev,
         reservation: finalReservation,
@@ -285,13 +388,17 @@ export default function App() {
         tableReviews: [],
         tablePayments: mergedPayments,
         activeAct: 2,
-        activeGuestId: mergedGuests[0]?.id ?? 'host',
+        activeGuestId:
+          validExistingGuestLock?.guestId ??
+          mergedGuests.find((g) => !g.isHost)?.id ??
+          mergedGuests[0]?.id ??
+          'host',
         payFullTable: false,
         sommelierRecommendation: null,
         lastCampaign: null,
       }));
       setSommelierSheetOpen(false);
-      setWelcomeModalOpen(true);
+      setWelcomeModalOpen(!validExistingGuestLock);
       clearMesaQueryParam();
 
       // Seed Firebase RTDB in background if table wasn't stored there yet
@@ -326,9 +433,8 @@ export default function App() {
             snapshot.tableGuests.length > 0
               ? snapshot.tableGuests
               : prev.reservation.tableGuests;
-          const activeStillExists = nextGuests.some(
-            (g) => g.id === prev.activeGuestId
-          );
+          const lockedId = sessionLockRef.current?.guestId ?? prev.activeGuestId;
+          const lockedStillExists = nextGuests.some((g) => g.id === lockedId);
           return {
             ...prev,
             reservation: {
@@ -338,7 +444,7 @@ export default function App() {
             },
             orderItems: snapshot.orderItems,
             tablePayments: snapshot.tablePayments ?? prev.tablePayments,
-            activeGuestId: activeStillExists ? prev.activeGuestId : nextGuests[0].id,
+            activeGuestId: lockedStillExists ? lockedId : prev.activeGuestId,
           };
         });
       }
@@ -486,9 +592,8 @@ export default function App() {
               res.table!.guests.length > 0
                 ? res.table!.guests
                 : prev.reservation.tableGuests;
-            const activeStillExists = nextGuests.some(
-              (g) => g.id === prev.activeGuestId
-            );
+            const lockedId = sessionLockRef.current?.guestId ?? prev.activeGuestId;
+            const lockedStillExists = nextGuests.some((g) => g.id === lockedId);
             const hostGuest = nextGuests.find((g) => g.isHost);
             return {
               ...prev,
@@ -503,9 +608,7 @@ export default function App() {
               orderItems: res.table!.tableItems,
               tableReviews: res.table!.tableReviews,
               tablePayments: res.table!.tablePayments,
-              activeGuestId: activeStillExists
-                ? prev.activeGuestId
-                : nextGuests[0].id,
+              activeGuestId: lockedStillExists ? lockedId : prev.activeGuestId,
             };
           });
         }
@@ -561,10 +664,14 @@ export default function App() {
     );
   }, [journey.reservation]);
 
+  // Resolve locked session participant (always strictly bound to sessionLock when present)
+  const effectiveLockedGuestId = sessionLock?.guestId ?? journey.activeGuestId;
+  const isHostSession = sessionLock ? sessionLock.isHost : true;
+
   const activeGuestIndex = useMemo(() => {
-    const idx = tableGuests.findIndex((g) => g.id === journey.activeGuestId);
+    const idx = tableGuests.findIndex((g) => g.id === effectiveLockedGuestId);
     return idx >= 0 ? idx : 0;
-  }, [tableGuests, journey.activeGuestId]);
+  }, [tableGuests, effectiveLockedGuestId]);
 
   const activeGuest: TableGuest = useMemo(() => {
     return (
@@ -781,6 +888,14 @@ export default function App() {
         tableGuests: generatedGuests,
         createdAt: new Date().toISOString(),
       };
+      const hostGuest = generatedGuests.find((g) => g.isHost) ?? generatedGuests[0];
+      const hostLock: LockedSessionIdentity = {
+        guestId: hostGuest?.id ?? 'host',
+        isHost: true,
+      };
+      saveSessionGuestLock(newReservation.code, hostLock);
+      setSessionLock(hostLock);
+
       lastSommelierKeyRef.current = '';
       shouldBroadcastSyncRef.current = true;
       setSommelierSheetOpen(false);
@@ -789,7 +904,7 @@ export default function App() {
         ...prev,
         extractedCompanions: effectiveCompanions,
         reservation: newReservation,
-        activeGuestId: 'host',
+        activeGuestId: hostLock.guestId,
         payFullTable: false,
         orderItems: [],
         tableReviews: [],
@@ -813,6 +928,7 @@ export default function App() {
   );
 
   const handleAddTableGuest = useCallback(() => {
+    if (sessionLockRef.current && !sessionLockRef.current.isHost) return;
     const currentRes = journeyRef.current.reservation;
     if (!currentRes) return;
     const updatedGuests = addTableGuest(currentRes.tableGuests);
@@ -842,6 +958,7 @@ export default function App() {
   }, [runCloudWrite]);
 
   const handleRemoveTableGuest = useCallback((): boolean => {
+    if (sessionLockRef.current && !sessionLockRef.current.isHost) return false;
     const current = journeyRef.current;
     if (!current.reservation) return false;
     const { guests: updatedGuests, removed } = removeLastIdleGuest(
@@ -872,6 +989,7 @@ export default function App() {
 
   const handleUpdateGuestName = useCallback(
     (guestId: string, name: string, immediate = false) => {
+      if (sessionLockRef.current && !sessionLockRef.current.isHost) return;
       shouldBroadcastSyncRef.current = true;
       lastLocalMutationSeqRef.current += 1;
       setJourney((prev) => {
@@ -945,6 +1063,11 @@ export default function App() {
 
   const handleToggleGuestRestriction = useCallback(
     (guestId: string, restriction: DietaryRestriction) => {
+      const lock = sessionLockRef.current;
+      // Guests may ONLY edit their own dietary restrictions
+      if (lock && !lock.isHost && guestId !== lock.guestId) {
+        return;
+      }
       const currentRes = journeyRef.current.reservation;
       if (!currentRes) return;
       const guestIdx = currentRes.tableGuests.findIndex((g) => g.id === guestId);
@@ -995,6 +1118,8 @@ export default function App() {
     const hydrated = decoded ? hydrateInvitePayload(decoded) : null;
     if (!hydrated) return;
 
+    clearSessionGuestLock(hydrated.reservation.code);
+    setSessionLock(null);
     lastSommelierKeyRef.current = '';
     setSommelierSheetOpen(false);
     setJourney((prev) => ({
@@ -1009,20 +1134,28 @@ export default function App() {
 
   const handleSelectExistingGuestFromWelcome = useCallback(
     (guestId: string) => {
-      const guests = journey.reservation?.tableGuests ?? [];
+      const currentRes = journeyRef.current.reservation;
+      const guests = currentRes?.tableGuests ?? [];
       const pickedIdx = guests.findIndex((g) => g.id === guestId);
       const picked = pickedIdx >= 0 ? guests[pickedIdx] : undefined;
+      // Never allow an invited guest to claim the Host profile
+      if (!currentRes || !picked || picked.isHost) return;
+
+      const guestLock: LockedSessionIdentity = {
+        guestId: picked.id,
+        isHost: false,
+      };
+      saveSessionGuestLock(currentRes.code, guestLock);
+      setSessionLock(guestLock);
       setJourney((prev) => ({
         ...prev,
-        activeGuestId: guestId,
+        activeGuestId: picked.id,
       }));
       setWelcomeModalOpen(false);
-      if (picked) {
-        setJoinedGuestNotice(getGuestDisplayLabel(picked, pickedIdx));
-      }
+      setJoinedGuestNotice(getGuestDisplayLabel(picked, pickedIdx));
       clearMesaQueryParam();
     },
-    [journey.reservation]
+    []
   );
 
   const handleClaimBlankGuestFromWelcome = useCallback(
@@ -1036,12 +1169,21 @@ export default function App() {
       if (guestIdx < 0) return;
 
       const existingSlot = currentRes.tableGuests[guestIdx];
+      if (existingSlot.isHost) return;
+
       const updatedGuest: TableGuest = {
         ...existingSlot,
         name: cleanName,
         restrictions:
           restrictions.length > 0 ? [...restrictions] : [...existingSlot.restrictions],
       };
+
+      const guestLock: LockedSessionIdentity = {
+        guestId,
+        isHost: false,
+      };
+      saveSessionGuestLock(currentRes.code, guestLock);
+      setSessionLock(guestLock);
 
       shouldBroadcastSyncRef.current = true;
       setJourney((prev) => {
@@ -1100,6 +1242,13 @@ export default function App() {
       };
       const nextIndex = currentRes.tableGuests.length;
 
+      const guestLock: LockedSessionIdentity = {
+        guestId: newGuestId,
+        isHost: false,
+      };
+      saveSessionGuestLock(currentRes.code, guestLock);
+      setSessionLock(guestLock);
+
       shouldBroadcastSyncRef.current = true;
       setJourney((prev) => {
         if (!prev.reservation) return prev;
@@ -1125,14 +1274,6 @@ export default function App() {
     [runCloudWrite]
   );
 
-  const handleSelectActiveGuest = useCallback((guestId: string) => {
-    setJoinedGuestNotice(null);
-    setJourney((prev) => ({
-      ...prev,
-      activeGuestId: guestId,
-    }));
-  }, []);
-
   const handleAddOrderItem = useCallback(
     (item: MenuItem, viaUpsellIA: boolean, sharedWithTable = false) => {
       const current = journeyRef.current;
@@ -1140,10 +1281,9 @@ export default function App() {
       if (current.tablePayments.some((p) => p.scope === 'full')) {
         return;
       }
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
       const guests = current.reservation?.tableGuests ?? [];
-      const currentGuestIdxRaw = guests.findIndex(
-        (g) => g.id === current.activeGuestId
-      );
+      const currentGuestIdxRaw = guests.findIndex((g) => g.id === lockedId);
       const currentGuestIdx = currentGuestIdxRaw >= 0 ? currentGuestIdxRaw : 0;
       const currentGuest =
         guests[currentGuestIdx] ?? {
@@ -1230,15 +1370,14 @@ export default function App() {
       if (current.tablePayments.some((p) => p.scope === 'full')) {
         return;
       }
-      let idx = current.orderItems.findIndex(
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      // Strictly decrement ONLY items owned by the locked session participant
+      const idx = current.orderItems.findIndex(
         (o) =>
           o.menuItemId === menuItemId &&
           !o.sharedWithTable &&
-          o.orderedByGuestId === current.activeGuestId
+          canEditOrderItem(o, lockedId)
       );
-      if (idx < 0) {
-        idx = current.orderItems.findIndex((o) => o.menuItemId === menuItemId);
-      }
       if (idx < 0) return;
 
       const targetItem = current.orderItems[idx];
@@ -1284,6 +1423,91 @@ export default function App() {
     [runCloudWrite]
   );
 
+  const handleIncrementOrderItemByIndex = useCallback(
+    (itemIndex: number) => {
+      const current = journeyRef.current;
+      if (current.tablePayments.some((p) => p.scope === 'full')) {
+        return;
+      }
+      if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const targetItem = current.orderItems[itemIndex];
+      if (!canEditOrderItem(targetItem, lockedId)) return;
+
+      const incrementedItem: OrderItem = {
+        ...targetItem,
+        quantity: targetItem.quantity + 1,
+      };
+      const updated = [...current.orderItems];
+      updated[itemIndex] = incrementedItem;
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => ({
+        ...prev,
+        orderItems: updated,
+      }));
+
+      if (current.reservation) {
+        const code = current.reservation.code;
+        void runCloudWrite(() => syncUpsertItem(code, incrementedItem));
+      }
+    },
+    [runCloudWrite]
+  );
+
+  const handleDecrementOrderItemByIndex = useCallback(
+    (itemIndex: number) => {
+      const current = journeyRef.current;
+      if (current.tablePayments.some((p) => p.scope === 'full')) {
+        return;
+      }
+      if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const targetItem = current.orderItems[itemIndex];
+      if (!canEditOrderItem(targetItem, lockedId)) return;
+
+      const targetKey = getCloudOrderItemKey(targetItem);
+      const updated = [...current.orderItems];
+      let removedCompletely = false;
+      let decrementedItem: OrderItem | null = null;
+
+      if (targetItem.quantity <= 1) {
+        updated.splice(itemIndex, 1);
+        removedCompletely = true;
+      } else {
+        decrementedItem = {
+          ...targetItem,
+          quantity: targetItem.quantity - 1,
+        };
+        updated[itemIndex] = decrementedItem;
+      }
+
+      const stillHasMainDish = updated.some(
+        (o) => o.category === 'Destaque' || o.category === 'Prato'
+      );
+
+      shouldBroadcastSyncRef.current = true;
+      setJourney((prev) => ({
+        ...prev,
+        orderItems: updated,
+        sommelierRecommendation: stillHasMainDish
+          ? prev.sommelierRecommendation
+          : null,
+      }));
+
+      if (current.reservation) {
+        const code = current.reservation.code;
+        if (removedCompletely) {
+          void runCloudWrite(() => syncRemoveItem(code, targetKey));
+        } else if (decrementedItem) {
+          const itemToSync = decrementedItem;
+          void runCloudWrite(() => syncUpsertItem(code, itemToSync));
+        }
+      }
+    },
+    [runCloudWrite]
+  );
+
   const handleToggleShareOrderItem = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
@@ -1292,7 +1516,11 @@ export default function App() {
       }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
 
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
       const originalItem = current.orderItems[itemIndex];
+      // Strictly disallow toggling share state on another participant's item
+      if (!canEditOrderItem(originalItem, lockedId)) return;
+
       const oldKey = getCloudOrderItemKey(originalItem);
       const toggledItem: OrderItem = {
         ...originalItem,
@@ -1360,9 +1588,8 @@ export default function App() {
                 latest.reservation.guests,
                 latest.reservation.restrictions
               );
-        const payerIdxRaw = guests.findIndex(
-          (g) => g.id === latest.activeGuestId
-        );
+        const lockedId = sessionLockRef.current?.guestId ?? latest.activeGuestId;
+        const payerIdxRaw = guests.findIndex((g) => g.id === lockedId);
         const payerIdx = payerIdxRaw >= 0 ? payerIdxRaw : 0;
         const payer = guests[payerIdx] ?? guests[0];
         const payerName = getGuestDisplayLabel(payer, payerIdx);
@@ -1445,9 +1672,8 @@ export default function App() {
       }
 
       const isCollaborative = finalGuests.length >= 2;
-      const evaluatorIdxRaw = finalGuests.findIndex(
-        (g) => g.id === current.activeGuestId
-      );
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const evaluatorIdxRaw = finalGuests.findIndex((g) => g.id === lockedId);
       const evaluatorIdx = evaluatorIdxRaw >= 0 ? evaluatorIdxRaw : 0;
       const evaluator = finalGuests[evaluatorIdx] ?? finalGuests[0];
       const evaluatorName = getGuestDisplayLabel(evaluator, evaluatorIdx);
@@ -1610,6 +1836,8 @@ export default function App() {
   }, []);
 
   const handleResetJourney = useCallback(() => {
+    clearSessionGuestLock(journeyRef.current.reservation?.code);
+    setSessionLock(null);
     lastSommelierKeyRef.current = '';
     setSearchError(null);
     setInviteErrorToast(null);
@@ -1621,6 +1849,8 @@ export default function App() {
   }, []);
 
   const handleClearAll = useCallback(() => {
+    clearSessionGuestLock();
+    setSessionLock(null);
     lastSommelierKeyRef.current = '';
     clearedHistoryBeforeMsRef.current = Date.now();
     setSearchError(null);
@@ -1642,10 +1872,11 @@ export default function App() {
       if (act === 2 && !canAccessAct2) return;
       if (act === 3 && !canAccessAct3) return;
       setSommelierSheetOpen(false);
+      const lockedId = sessionLockRef.current?.guestId;
       setJourney((prev) => ({
         ...prev,
         activeAct: act,
-        activeGuestId: prev.activeGuestId || 'host',
+        activeGuestId: lockedId || prev.activeGuestId || 'host',
       }));
     },
     [canAccessAct2, canAccessAct3]
@@ -1658,6 +1889,75 @@ export default function App() {
     );
     return itemsTotal + journey.savedBenefits.length;
   }, [journey.orderItems, journey.savedBenefits.length]);
+
+  const handleOpenBiDashboard = useCallback(() => {
+    setMobileDrawerOpen(false);
+    setIsBiViewOpen(true);
+    if (typeof window !== 'undefined' && window.history) {
+      const params = new URLSearchParams(window.location.search);
+      params.set('view', 'bi');
+      window.history.replaceState(
+        {},
+        '',
+        `${window.location.pathname}?${params.toString()}`
+      );
+    }
+  }, []);
+
+  const handleCloseBiDashboard = useCallback(() => {
+    setIsBiViewOpen(false);
+    clearBiViewQueryParam();
+  }, []);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      setIsBiViewOpen(readIsBiViewFromUrl());
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const localBiFallback = useMemo(() => {
+    const tables = [];
+    if (journey.reservation) {
+      const restaurant = getRestaurantById(journey.reservation.restaurantId);
+      if (restaurant) {
+        tables.push({
+          reservation: journey.reservation,
+          restaurant,
+          guests: journey.reservation.tableGuests ?? [],
+          tableItems: journey.orderItems,
+          tableReviews: journey.tableReviews,
+          tablePayments: journey.tablePayments,
+          updatedAt: Date.now(),
+        });
+      }
+    }
+    return {
+      tables,
+      history: journey.visitHistory,
+    };
+  }, [
+    journey.reservation,
+    journey.orderItems,
+    journey.tableReviews,
+    journey.tablePayments,
+    journey.visitHistory,
+  ]);
+
+  if (isBiViewOpen) {
+    return (
+      <BiExecutiveDashboard
+        mode={circadianMode}
+        onToggleMode={() =>
+          setCircadianMode((prev) => (prev === 'day' ? 'night' : 'day'))
+        }
+        onBackToApp={handleCloseBiDashboard}
+        localFallback={localBiFallback}
+      />
+    );
+  }
 
   return (
     <div
@@ -1799,6 +2099,8 @@ export default function App() {
                   onToggleGuestRestriction={handleToggleGuestRestriction}
                   onOpenAsGuest={handleOpenAsGuestPreview}
                   onEditReservation={() => {
+                    clearSessionGuestLock(journeyRef.current.reservation?.code);
+                    setSessionLock(null);
                     setSommelierSheetOpen(false);
                     setJoinedGuestNotice(null);
                     setJourney((prev) => ({
@@ -1813,24 +2115,27 @@ export default function App() {
                       lastCampaign: null,
                     }));
                   }}
-                  onSimulateArrival={() =>
+                  onSimulateArrival={() => {
+                    const lockedId = sessionLockRef.current?.guestId ?? 'host';
                     setJourney((prev) => ({
                       ...prev,
                       activeAct: 2,
-                      activeGuestId: 'host',
-                    }))
-                  }
+                      activeGuestId: lockedId,
+                    }));
+                  }}
                 />
               )}
 
               {journey.activeAct === 2 && journey.reservation && (
                 <Act2InHall
                   reservation={journey.reservation}
-                  activeGuestId={journey.activeGuestId}
-                  onSelectActiveGuest={handleSelectActiveGuest}
+                  activeGuestId={effectiveLockedGuestId}
+                  isHostSession={isHostSession}
                   orderItems={journey.orderItems}
                   onAddItem={handleAddOrderItem}
                   onDecrementItem={handleDecrementOrderItem}
+                  onIncrementOrderItemByIndex={handleIncrementOrderItemByIndex}
+                  onDecrementOrderItemByIndex={handleDecrementOrderItemByIndex}
                   onToggleShareItem={handleToggleShareOrderItem}
                   onAddGuest={handleAddTableGuest}
                   onRemoveGuest={handleRemoveTableGuest}
@@ -1849,10 +2154,11 @@ export default function App() {
                   tablePayments={journey.tablePayments}
                   onProceedToCheckout={() => {
                     setSommelierSheetOpen(false);
+                    const lockedId = sessionLockRef.current?.guestId;
                     setJourney((prev) => ({
                       ...prev,
                       activeAct: 3,
-                      activeGuestId: prev.activeGuestId || 'host',
+                      activeGuestId: lockedId || prev.activeGuestId || 'host',
                     }));
                   }}
                 />
@@ -1861,8 +2167,7 @@ export default function App() {
               {journey.activeAct === 3 && journey.reservation && (
                 <Act3PostVisit
                   reservation={journey.reservation}
-                  activeGuestId={journey.activeGuestId}
-                  onSelectActiveGuest={handleSelectActiveGuest}
+                  activeGuestId={effectiveLockedGuestId}
                   payFullTable={journey.payFullTable}
                   onTogglePayFullTable={(payFullTable) =>
                     setJourney((prev) => ({ ...prev, payFullTable }))
@@ -1919,6 +2224,7 @@ export default function App() {
                 visitHistory={journey.visitHistory}
                 onClearVisitHistory={handleClearVisitHistory}
                 onMinimizeDesktop={() => setIsDataPanelOpen(false)}
+                onOpenBiDashboard={handleOpenBiDashboard}
               />
             </div>
           )}
@@ -1959,6 +2265,7 @@ export default function App() {
               visitHistory={journey.visitHistory}
               onClearVisitHistory={handleClearVisitHistory}
               onCloseMobileDrawer={() => setMobileDrawerOpen(false)}
+              onOpenBiDashboard={handleOpenBiDashboard}
             />
           </div>
         </div>

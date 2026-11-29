@@ -52,6 +52,7 @@ interface LiveDataPanelProps {
   onClearVisitHistory?: () => void;
   onMinimizeDesktop?: () => void;
   onCloseMobileDrawer?: () => void;
+  onOpenBiDashboard?: () => void;
 }
 
 export function LiveDataPanel({
@@ -69,6 +70,7 @@ export function LiveDataPanel({
   onClearVisitHistory,
   onMinimizeDesktop,
   onCloseMobileDrawer,
+  onOpenBiDashboard,
 }: LiveDataPanelProps) {
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const metrics = useMemo(
@@ -128,17 +130,30 @@ export function LiveDataPanel({
       data-testid="live-data-panel"
       className="space-y-4"
     >
-      {/* Panel Header + Discreet AI Mode Indicator */}
-      <div className="flex items-center justify-between gap-3">
-        <div>
-          <h2 className="font-display text-lg font-bold text-[#1A1A1A] dark:text-[#F4F4F5] leading-tight">
-            Painel de Dados &amp; Métricas ao Vivo
-          </h2>
-          <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] mt-0.5">
-            Sincronização na nuvem + localStorage e impacto de negócio
-          </p>
+      {/* Panel Header + Discreet BI Entry & AI Mode Indicator */}
+      <div className="space-y-2.5">
+        <div className="flex items-start justify-between gap-2">
+          <div className="min-w-0">
+            <h2 className="font-display text-lg font-bold text-[#1A1A1A] dark:text-[#F4F4F5] leading-tight">
+              Painel de Dados &amp; Métricas ao Vivo
+            </h2>
+            <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] mt-0.5">
+              Sincronização na nuvem + localStorage e impacto de negócio
+            </p>
+          </div>
+          {onCloseMobileDrawer && (
+            <button
+              type="button"
+              onClick={onCloseMobileDrawer}
+              aria-label="Fechar painel Dados e Benefícios"
+              className="w-10 h-10 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] flex items-center justify-center text-[#1A1A1A] dark:text-[#F4F4F5] cursor-pointer shrink-0"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
-        <div className="flex items-center gap-2 shrink-0">
+
+        <div className="flex items-center justify-between gap-2 flex-wrap">
           <div
             data-testid="ai-source-indicator"
             className={`inline-flex items-center gap-1.5 text-xs font-medium px-2.5 py-1 rounded-lg border whitespace-nowrap ${
@@ -160,30 +175,33 @@ export function LiveDataPanel({
             )}
           </div>
 
-          {onMinimizeDesktop && (
-            <button
-              type="button"
-              data-testid="minimize-data-panel-button"
-              onClick={onMinimizeDesktop}
-              title="Minimizar painel Dados & Benefícios"
-              aria-label="Minimizar painel Dados e Benefícios"
-              className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#EA1D2C]/50 text-xs font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#1A1A1A] dark:hover:text-[#F4F4F5] transition-colors cursor-pointer whitespace-nowrap"
-            >
-              <PanelRightClose className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Minimizar</span>
-            </button>
-          )}
+          <div className="flex items-center gap-2 shrink-0">
+            {onOpenBiDashboard && (
+              <button
+                type="button"
+                data-testid="open-bi-dashboard-button"
+                onClick={onOpenBiDashboard}
+                className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[#EA1D2C]/40 dark:border-[#EA1D2C]/50 bg-[#EA1D2C]/5 dark:bg-[#EA1D2C]/15 hover:bg-[#EA1D2C] hover:text-white text-xs font-semibold text-[#EA1D2C] dark:text-red-300 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <span aria-hidden="true">📊</span>
+                <span>Painel BI</span>
+              </button>
+            )}
 
-          {onCloseMobileDrawer && (
-            <button
-              type="button"
-              onClick={onCloseMobileDrawer}
-              aria-label="Fechar painel Dados e Benefícios"
-              className="w-10 h-10 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] flex items-center justify-center text-[#1A1A1A] dark:text-[#F4F4F5] cursor-pointer"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          )}
+            {onMinimizeDesktop && (
+              <button
+                type="button"
+                data-testid="minimize-data-panel-button"
+                onClick={onMinimizeDesktop}
+                title="Minimizar painel Dados & Benefícios"
+                aria-label="Minimizar painel Dados e Benefícios"
+                className="hidden lg:inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#EA1D2C]/50 text-xs font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#1A1A1A] dark:hover:text-[#F4F4F5] transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <PanelRightClose className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Minimizar</span>
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

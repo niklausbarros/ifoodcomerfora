@@ -17,6 +17,7 @@ import {
   Gift,
   UserPlus,
   X,
+  Lock,
 } from 'lucide-react';
 import { getMenuByRestaurantId } from '../data/mockData.ts';
 import type {
@@ -34,10 +35,12 @@ import { getItemRestrictionViolations } from '../utils/dietary.ts';
 import {
   calculateOrderMetrics,
   calculateTableSplit,
+  canEditOrderItem,
   formatBRL,
+  getDisplayGuestInitials,
+  getDisplayGuestName,
+  getDisplayGuestNameById,
   getGuestDisplayLabel,
-  getGuestDisplayLabelById,
-  getGuestInitials,
   getPaymentMethodLabel,
 } from '../utils/metrics.ts';
 import { SommelierSheet } from './SommelierSheet.tsx';
@@ -46,7 +49,7 @@ import { TableInvitePanel } from './TableInvitePanel.tsx';
 interface Act2InHallProps {
   reservation: Reservation;
   activeGuestId: string;
-  onSelectActiveGuest: (guestId: string) => void;
+  isHostSession: boolean;
   orderItems: OrderItem[];
   onAddItem: (
     item: MenuItem,
@@ -54,6 +57,8 @@ interface Act2InHallProps {
     sharedWithTable?: boolean
   ) => void;
   onDecrementItem: (menuItemId: number) => void;
+  onIncrementOrderItemByIndex: (itemIndex: number) => void;
+  onDecrementOrderItemByIndex: (itemIndex: number) => void;
   onToggleShareItem: (itemIndex: number) => void;
   onAddGuest: () => void;
   onRemoveGuest: () => boolean;
@@ -87,10 +92,12 @@ const CATEGORY_TABS: { key: MenuCategory; label: string }[] = [
 export function Act2InHall({
   reservation,
   activeGuestId,
-  onSelectActiveGuest,
+  isHostSession,
   orderItems,
   onAddItem,
   onDecrementItem,
+  onIncrementOrderItemByIndex,
+  onDecrementOrderItemByIndex,
   onToggleShareItem,
   onAddGuest,
   onRemoveGuest,
@@ -135,6 +142,22 @@ export function Act2InHall({
   const activeGuestIdx = activeGuestIdxRaw >= 0 ? activeGuestIdxRaw : 0;
   const activeGuest = tableGuests[activeGuestIdx] ?? tableGuests[0];
   const activeGuestLabel = getGuestDisplayLabel(activeGuest, activeGuestIdx);
+  const activeGuestDisplayName = getDisplayGuestName(
+    activeGuest,
+    activeGuest.id,
+    activeGuestIdx
+  );
+  const activeGuestInitials = getDisplayGuestInitials(
+    activeGuest,
+    activeGuest.id
+  );
+  const otherTableGuests = useMemo(
+    () =>
+      tableGuests
+        .map((guest, idx) => ({ guest, idx }))
+        .filter(({ guest }) => guest.id !== activeGuest.id),
+    [tableGuests, activeGuest.id]
+  );
   const activeRestrictions = activeGuest.restrictions;
 
   const menuItems = useMemo(
@@ -238,10 +261,12 @@ export function Act2InHall({
       if (o.sharedWithTable) {
         labels.push(`Mesa ÷${tableGuests.length} (${o.quantity}x)`);
       } else {
-        const owner = getGuestDisplayLabelById(
+        const owner = getDisplayGuestNameById(
           tableGuests,
           o.orderedByGuestId,
-          o.orderedByName
+          activeGuest.id,
+          o.orderedByName,
+          { short: true }
         );
         labels.push(`${owner} (${o.quantity}x)`);
       }
@@ -253,6 +278,15 @@ export function Act2InHall({
     () => tablePayments.find((p) => p.scope === 'full') ?? null,
     [tablePayments]
   );
+  const fullPaymentPayerDisplayName = fullPayment
+    ? getDisplayGuestNameById(
+        tableGuests,
+        fullPayment.payerGuestId,
+        activeGuest.id,
+        fullPayment.payerName,
+        { short: true }
+      )
+    : '';
   const isTablePaidLocked = Boolean(fullPayment);
 
   const showFloatingSommelierPill =
@@ -279,7 +313,7 @@ export function Act2InHall({
             />
             <div className="min-w-0 flex-1">
               <p className="font-display text-sm font-bold text-emerald-900 dark:text-emerald-100 leading-snug">
-                A conta da mesa já foi paga por {fullPayment.payerName}!
+                A conta da mesa já foi paga por {fullPaymentPayerDisplayName}!
               </p>
               <p className="text-xs text-emerald-800 dark:text-emerald-300 mt-0.5 tabular-nums">
                 {formatBRL(fullPayment.amount)} via {getPaymentMethodLabel(fullPayment.method)} · Novos itens bloqueados na comanda.
@@ -401,86 +435,99 @@ export function Act2InHall({
             </div>
           )}
 
-          {/* Collaborative Profile Switcher ("Quem está pedindo agora?") */}
+          {/* Locked Per-Device Session Identity + Read-Only Table Presence */}
           {isCollaborative && (
             <div
-              data-testid="guest-switcher"
-              className="pt-3 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-2"
+              data-testid="locked-session-block"
+              className="pt-3 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-2.5"
             >
-              <p className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                Quem está pedindo agora?
-              </p>
               <div
-                className="flex items-center gap-2 overflow-x-auto pb-1 -mx-1 px-1"
-                role="radiogroup"
-                aria-label="Selecionar quem está pedindo agora"
+                data-testid="locked-session-header"
+                className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-[#EA1D2C]/8 dark:bg-[#EA1D2C]/14 border border-[#EA1D2C]/25"
               >
-                {tableGuests.map((guest, guestIndex) => {
-                  const isSelected = guest.id === activeGuest.id;
-                  const guestRow = split.byGuest.find(
-                    (r) => r.guestId === guest.id
-                  );
-                  const guestLabel = getGuestDisplayLabel(guest, guestIndex);
-                  const hasName = guest.name.trim().length > 0;
-                  return (
-                    <button
-                      key={guest.id}
-                      type="button"
-                      role="radio"
-                      aria-checked={isSelected}
-                      data-testid={`guest-pill-${guest.id}`}
-                      onClick={() => onSelectActiveGuest(guest.id)}
-                      className={`h-11 pl-1.5 pr-3 rounded-xl border inline-flex items-center gap-2 transition-all cursor-pointer shrink-0 whitespace-nowrap ${
-                        isSelected
-                          ? 'bg-[#EA1D2C] text-white border-[#EA1D2C] shadow-xs'
-                          : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#1A1A1A] dark:text-[#F4F4F5] border-[#E8E6E1] dark:border-[#27272A] hover:border-[#EA1D2C]/50'
-                      }`}
+                <div className="flex items-center gap-2 min-w-0">
+                  <span
+                    aria-hidden="true"
+                    className="w-7 h-7 rounded-lg bg-[#EA1D2C] text-white text-[10px] font-bold flex items-center justify-center shrink-0"
+                  >
+                    {activeGuestInitials || (
+                      <User className="w-3.5 h-3.5" aria-hidden="true" />
+                    )}
+                  </span>
+                  <div className="min-w-0 leading-tight">
+                    <span className="block text-[10px] font-medium text-[#6B7280] dark:text-[#A1A1AA]">
+                      Pedindo como:
+                    </span>
+                    <span
+                      data-testid="locked-session-name"
+                      className="block text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] truncate"
                     >
-                      <span
-                        aria-hidden="true"
-                        className={`w-7 h-7 rounded-lg text-[10px] font-bold flex items-center justify-center shrink-0 ${
-                          isSelected
-                            ? 'bg-white/20 text-white'
-                            : 'bg-white dark:bg-[#18181B] text-[#1A1A1A] dark:text-[#F4F4F5] border border-[#E8E6E1] dark:border-[#27272A]'
-                        }`}
-                      >
-                        {hasName ? (
-                          getGuestInitials(guest.name)
-                        ) : (
-                          <User className="w-3.5 h-3.5" aria-hidden="true" />
-                        )}
-                      </span>
-                      <span className="text-left leading-tight">
-                        <span className="block text-xs font-semibold">
-                          {guestLabel}
+                      {activeGuestDisplayName}
+                      {activeGuestSplit && activeGuestSplit.individualTotal > 0 && (
+                        <span className="ml-1 font-normal text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                          · {formatBRL(activeGuestSplit.individualTotal)}
+                        </span>
+                      )}
+                    </span>
+                  </div>
+                </div>
+                <span
+                  title="Sessão protegida neste aparelho"
+                  className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0 whitespace-nowrap"
+                >
+                  <Lock className="w-3 h-3" aria-hidden="true" />
+                  <span>Seu perfil</span>
+                </span>
+              </div>
+
+              {otherTableGuests.length > 0 && (
+                <div
+                  data-testid="other-table-guests"
+                  className="space-y-1.5"
+                >
+                  <p className="text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA]">
+                    Também na mesa:
+                  </p>
+                  <div className="flex items-center gap-1.5 flex-wrap pointer-events-none select-none">
+                    {otherTableGuests.map(({ guest, idx }) => {
+                      const guestRow = split.byGuest.find(
+                        (r) => r.guestId === guest.id
+                      );
+                      const otherLabel = getDisplayGuestName(
+                        guest,
+                        activeGuest.id,
+                        idx
+                      );
+                      const otherInitials = getDisplayGuestInitials(
+                        guest,
+                        activeGuest.id
+                      );
+                      return (
+                        <span
+                          key={guest.id}
+                          data-testid={`other-guest-chip-${guest.id}`}
+                          className="h-8 pl-1.5 pr-2.5 rounded-lg border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#1A1A1A] dark:text-[#E4E4E7] inline-flex items-center gap-1.5 text-[11px] font-medium whitespace-nowrap"
+                        >
+                          <span
+                            aria-hidden="true"
+                            className="w-5 h-5 rounded-md bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] text-[9px] font-bold flex items-center justify-center shrink-0"
+                          >
+                            {otherInitials || (
+                              <User className="w-3 h-3 text-[#6B7280]" aria-hidden="true" />
+                            )}
+                          </span>
+                          <span>{otherLabel}</span>
                           {guestRow && guestRow.individualTotal > 0 && (
-                            <span
-                              className={`ml-1 font-normal tabular-nums ${
-                                isSelected
-                                  ? 'text-white/85'
-                                  : 'text-[#6B7280] dark:text-[#A1A1AA]'
-                              }`}
-                            >
+                            <span className="text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
                               · {formatBRL(guestRow.individualTotal)}
                             </span>
                           )}
                         </span>
-                        {guest.restrictions.length > 0 && (
-                          <span
-                            className={`block text-[10px] ${
-                              isSelected
-                                ? 'text-white/90'
-                                : 'text-emerald-700 dark:text-emerald-400'
-                            }`}
-                          >
-                            {guest.restrictions.join(' · ')}
-                          </span>
-                        )}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -766,7 +813,7 @@ export function Act2InHall({
               data-testid="collaborative-comanda-drawer"
               className="px-4 pt-3 pb-2 border-b border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] max-h-56 overflow-y-auto space-y-2.5"
             >
-              <div className="flex items-center justify-between">
+              <div className="flex items-center justify-between gap-2">
                 <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
                   <Receipt
                     className="w-3.5 h-3.5 text-[#EA1D2C]"
@@ -775,49 +822,88 @@ export function Act2InHall({
                   <span>Pedidos da mesa ({metrics.totalItems})</span>
                 </p>
                 <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
-                  Toque pra dividir ou deixar individual
+                  Você só altera seus próprios itens
                 </span>
               </div>
 
-              <ul className="space-y-1.5">
+              <ul className="space-y-2">
                 {orderItems.map((orderItem, index) => {
-                  const ownerLabel = orderItem.sharedWithTable
-                    ? `Mesa ÷${tableGuests.length}`
-                    : getGuestDisplayLabelById(
-                        tableGuests,
-                        orderItem.orderedByGuestId,
-                        orderItem.orderedByName
-                      );
+                  const isOwnItem = canEditOrderItem(orderItem, activeGuest.id);
+                  const ownerShortName = getDisplayGuestNameById(
+                    tableGuests,
+                    orderItem.orderedByGuestId,
+                    activeGuest.id,
+                    orderItem.orderedByName,
+                    { short: true }
+                  );
+                  const ownerTag = orderItem.sharedWithTable
+                    ? isOwnItem
+                      ? `Mesa ÷${tableGuests.length}`
+                      : `Mesa ÷${tableGuests.length} · Pedido por ${ownerShortName}`
+                    : isOwnItem
+                      ? 'Seu pedido'
+                      : `Pedido por ${ownerShortName}`;
                   return (
                     <li
                       key={`${orderItem.menuItemId}-${orderItem.orderedByGuestId}-${orderItem.sharedWithTable ? 'shared' : 'solo'}-${index}`}
+                      data-testid={`comanda-item-row-${index}`}
+                      data-own-item={isOwnItem ? 'true' : 'false'}
                       className="flex items-center justify-between gap-2 text-xs py-1"
                     >
-                      <div className="min-w-0 flex items-center gap-1.5">
-                        <span
-                          className={`text-[10px] font-semibold px-1.5 py-0.5 rounded shrink-0 ${
-                            orderItem.sharedWithTable
-                              ? 'bg-[#EA1D2C]/10 text-[#EA1D2C]'
-                              : 'bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#E4E4E7]'
-                          }`}
-                        >
-                          {ownerLabel}
-                        </span>
-                        <span className="truncate text-[#1A1A1A] dark:text-[#E4E4E7]">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <span className="block truncate font-medium text-[#1A1A1A] dark:text-[#E4E4E7]">
                           {orderItem.quantity}x {orderItem.name}
                         </span>
+                        <span
+                          className={`inline-block text-[10px] font-semibold px-1.5 py-0.5 rounded ${
+                            orderItem.sharedWithTable
+                              ? 'bg-[#EA1D2C]/10 text-[#EA1D2C]'
+                              : isOwnItem
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200/70 dark:border-emerald-900/60'
+                                : 'bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] text-[#6B7280] dark:text-[#A1A1AA]'
+                          }`}
+                        >
+                          {ownerTag}
+                        </span>
                       </div>
-                      <div className="flex items-center gap-2 shrink-0">
-                        {!isTablePaidLocked && (
-                          <button
-                            type="button"
-                            onClick={() => onToggleShareItem(index)}
-                            className="text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#EA1D2C] underline cursor-pointer whitespace-nowrap"
-                          >
-                            {orderItem.sharedWithTable ? 'Individual' : 'Dividir'}
-                          </button>
+
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        {isOwnItem && !isTablePaidLocked && (
+                          <>
+                            <div className="inline-flex items-center rounded-lg border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B]">
+                              <button
+                                type="button"
+                                data-testid={`comanda-dec-${index}`}
+                                onClick={() => onDecrementOrderItemByIndex(index)}
+                                aria-label={`Diminuir quantidade de ${orderItem.name}`}
+                                className="w-7 h-7 flex items-center justify-center text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] cursor-pointer"
+                              >
+                                <Minus className="w-3 h-3" />
+                              </button>
+                              <span className="w-5 text-center text-[11px] font-bold tabular-nums text-[#1A1A1A] dark:text-[#F4F4F5]">
+                                {orderItem.quantity}
+                              </span>
+                              <button
+                                type="button"
+                                data-testid={`comanda-inc-${index}`}
+                                onClick={() => onIncrementOrderItemByIndex(index)}
+                                aria-label={`Aumentar quantidade de ${orderItem.name}`}
+                                className="w-7 h-7 flex items-center justify-center text-[#EA1D2C] hover:bg-[#EA1D2C]/10 rounded-r-lg cursor-pointer"
+                              >
+                                <Plus className="w-3 h-3" />
+                              </button>
+                            </div>
+                            <button
+                              type="button"
+                              data-testid={`comanda-share-toggle-${index}`}
+                              onClick={() => onToggleShareItem(index)}
+                              className="text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] hover:text-[#EA1D2C] underline cursor-pointer whitespace-nowrap px-0.5"
+                            >
+                              {orderItem.sharedWithTable ? 'Individual' : 'Dividir'}
+                            </button>
+                          </>
                         )}
-                        <span className="font-semibold tabular-nums text-[#1A1A1A] dark:text-[#F4F4F5]">
+                        <span className="font-semibold tabular-nums text-[#1A1A1A] dark:text-[#F4F4F5] min-w-[54px] text-right">
                           {formatBRL(orderItem.price * orderItem.quantity)}
                         </span>
                       </div>
@@ -832,15 +918,24 @@ export function Act2InHall({
                 className="pt-2.5 mt-1 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-1.5"
               >
                 <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed tabular-nums">
-                  {split.byGuest.map((row, idx) => (
-                    <span key={row.guestId}>
-                      {idx > 0 && ' • '}
-                      <strong className="text-[#1A1A1A] dark:text-[#E4E4E7]">
-                        {row.name}:
-                      </strong>{' '}
-                      {formatBRL(row.individualTotal)}
-                    </span>
-                  ))}
+                  {split.byGuest.map((row, idx) => {
+                    const rowDisplayName = getDisplayGuestNameById(
+                      tableGuests,
+                      row.guestId,
+                      activeGuest.id,
+                      row.name,
+                      { short: true }
+                    );
+                    return (
+                      <span key={row.guestId}>
+                        {idx > 0 && ' • '}
+                        <strong className="text-[#1A1A1A] dark:text-[#E4E4E7]">
+                          {rowDisplayName}:
+                        </strong>{' '}
+                        {formatBRL(row.individualTotal)}
+                      </span>
+                    );
+                  })}
                   {split.sharedTotal > 0 && (
                     <span>
                       {' • '}
@@ -887,7 +982,7 @@ export function Act2InHall({
                   </div>
                   <div className="flex items-center gap-2 flex-wrap mt-0.5">
                     <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
-                      Parte de {activeGuestLabel}:{' '}
+                      Sua parte:{' '}
                       <strong
                         data-testid="active-guest-share"
                         className="text-[#1A1A1A] dark:text-[#F4F4F5]"
@@ -994,6 +1089,8 @@ export function Act2InHall({
             <TableInvitePanel
               reservation={reservation}
               orderItems={orderItems}
+              lockedGuestId={activeGuest.id}
+              isHostSession={isHostSession}
               onAddGuest={onAddGuest}
               onRemoveGuest={onRemoveGuest}
               onUpdateGuestName={onUpdateGuestName}

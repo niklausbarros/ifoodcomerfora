@@ -943,3 +943,131 @@ export async function fetchVisitHistory(): Promise<FetchVisitHistoryResult> {
     return { ok: false, visits: [] };
   }
 }
+
+export interface BiCloudSnapshot {
+  ok: boolean;
+  source: 'firebase' | 'local';
+  tables: ParsedLiveTable[];
+  history: VisitHistoryRecord[];
+  fetchedAt: string;
+}
+
+export interface BiLocalFallbackInput {
+  tables?: ParsedLiveTable[];
+  history?: VisitHistoryRecord[];
+}
+
+/**
+ * Parses the full `/mesas.json` map from Firebase Realtime Database into
+ * normalized, deduplicated ParsedLiveTable records sorted by most recent update.
+ */
+export function parseAllCloudTables(raw: unknown): ParsedLiveTable[] {
+  if (!raw || typeof raw !== 'object') return [];
+  const entries = Array.isArray(raw)
+    ? raw
+    : Object.values(raw as Record<string, unknown>);
+
+  const byCode = new Map<string, ParsedLiveTable>();
+  for (const entry of entries) {
+    const parsed = parseCloudTablePayload(entry);
+    if (!parsed) continue;
+    const codeKey = parsed.reservation.code.trim().toUpperCase();
+    const existing = byCode.get(codeKey);
+    if (!existing || parsed.updatedAt >= existing.updatedAt) {
+      byCode.set(codeKey, parsed);
+    }
+  }
+
+  return Array.from(byCode.values()).sort((a, b) => {
+    if (b.updatedAt !== a.updatedAt) return b.updatedAt - a.updatedAt;
+    return b.reservation.code.localeCompare(a.reservation.code);
+  });
+}
+
+async function fetchBiEndpointJson(
+  url: string,
+  timeoutMs = 7000
+): Promise<{ ok: boolean; data: unknown }> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      cache: 'no-store',
+      signal: controller.signal,
+    });
+    if (!res.ok) {
+      return { ok: false, data: null };
+    }
+    const data = (await res.json()) as unknown;
+    return { ok: true, data };
+  } catch {
+    return { ok: false, data: null };
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+/**
+ * Parallel REST fetch of `/mesas.json` and `/historico.json` for the Executive BI Dashboard,
+ * automatically falling back to local data if offline or if cloud collections are empty.
+ */
+export async function fetchBiSnapshot(
+  localFallback?: BiLocalFallbackInput
+): Promise<BiCloudSnapshot> {
+  const fetchedAt = new Date().toISOString();
+  const fallbackTables = localFallback?.tables ?? [];
+  const fallbackHistory = localFallback?.history ?? [];
+
+  if (typeof fetch !== 'function') {
+    return {
+      ok: false,
+      source: 'local',
+      tables: fallbackTables,
+      history: fallbackHistory,
+      fetchedAt,
+    };
+  }
+
+  const [mesasRes, historicoRes] = await Promise.all([
+    fetchBiEndpointJson(`${FIREBASE_DB_URL}/mesas.json`),
+    fetchBiEndpointJson(`${FIREBASE_DB_URL}/historico.json`),
+  ]);
+
+  const anyCloudOk = mesasRes.ok || historicoRes.ok;
+  if (!anyCloudOk) {
+    return {
+      ok: false,
+      source: 'local',
+      tables: fallbackTables,
+      history: fallbackHistory,
+      fetchedAt,
+    };
+  }
+
+  const cloudTables = mesasRes.ok ? parseAllCloudTables(mesasRes.data) : [];
+  const cloudHistory = historicoRes.ok
+    ? parseCloudVisitHistory(historicoRes.data)
+    : [];
+
+  const cloudHasAnyData = cloudTables.length > 0 || cloudHistory.length > 0;
+  if (!cloudHasAnyData && (fallbackTables.length > 0 || fallbackHistory.length > 0)) {
+    return {
+      ok: true,
+      source: 'local',
+      tables: fallbackTables,
+      history: fallbackHistory,
+      fetchedAt,
+    };
+  }
+
+  return {
+    ok: true,
+    source: 'firebase',
+    tables: cloudTables,
+    history: cloudHistory,
+    fetchedAt,
+  };
+}
+

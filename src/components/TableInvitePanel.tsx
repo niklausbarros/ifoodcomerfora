@@ -16,8 +16,9 @@ import type {
   Reservation,
 } from '../types/journey.ts';
 import {
-  getGuestDisplayLabel,
-  getGuestInitials,
+  canModifyGuestInInviteModal,
+  getDisplayGuestInitials,
+  getDisplayGuestName,
   MAX_GUESTS_PER_TABLE,
 } from '../utils/metrics.ts';
 import { buildTableInviteLink } from '../utils/tableInvite.ts';
@@ -25,6 +26,8 @@ import { buildTableInviteLink } from '../utils/tableInvite.ts';
 interface TableInvitePanelProps {
   reservation: Reservation;
   orderItems: OrderItem[];
+  lockedGuestId?: string;
+  isHostSession?: boolean;
   onAddGuest: () => void;
   onRemoveGuest: () => boolean;
   onUpdateGuestName: (guestId: string, name: string, immediate?: boolean) => void;
@@ -36,6 +39,8 @@ interface TableInvitePanelProps {
 export function TableInvitePanel({
   reservation,
   orderItems,
+  lockedGuestId = 'host',
+  isHostSession = true,
   onAddGuest,
   onRemoveGuest,
   onUpdateGuestName,
@@ -89,66 +94,89 @@ export function TableInvitePanel({
           <span>{title}</span>
         </h2>
         <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
-          Adicione ou edite quem vai à mesa — o link já leva a reserva e os pratos da comanda.
+          {isHostSession
+            ? 'Adicione ou edite quem vai à mesa — o link já leva a reserva e os pratos da comanda.'
+            : 'Copie o link para chamar mais amigos ou atualize suas próprias restrições alimentares.'}
         </p>
       </div>
 
-      {/* Compact - | X pessoas (máx. 10) | + Stepper */}
-      <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-full bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A]">
-        <button
-          type="button"
-          disabled={guestCount <= 1}
-          onClick={handleDecrementGuest}
-          data-testid="invite-stepper-minus"
-          aria-label="Remover último convidado"
-          className="w-9 h-9 rounded-full bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] disabled:opacity-35 disabled:cursor-not-allowed text-[#1A1A1A] dark:text-[#F4F4F5] hover:border-[#EA1D2C] hover:text-[#EA1D2C] flex items-center justify-center transition-colors cursor-pointer shrink-0"
-        >
-          <Minus className="w-4 h-4" />
-        </button>
+      {/* Host-only Compact - | X pessoas (máx. 10) | + Stepper */}
+      {isHostSession ? (
+        <div className="flex items-center justify-between gap-2 px-2 py-1.5 rounded-full bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A]">
+          <button
+            type="button"
+            disabled={guestCount <= 1}
+            onClick={handleDecrementGuest}
+            data-testid="invite-stepper-minus"
+            aria-label="Remover último convidado"
+            className="w-9 h-9 rounded-full bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] disabled:opacity-35 disabled:cursor-not-allowed text-[#1A1A1A] dark:text-[#F4F4F5] hover:border-[#EA1D2C] hover:text-[#EA1D2C] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            <Minus className="w-4 h-4" />
+          </button>
 
-        <span
-          data-testid="invite-stepper-count"
-          aria-live="polite"
-          className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums text-center"
-        >
-          {guestCount} {guestCount === 1 ? 'pessoa' : 'pessoas'}{' '}
-          <span className="font-normal text-[#6B7280] dark:text-[#A1A1AA]">
-            (máx. {MAX_GUESTS_PER_TABLE})
+          <span
+            data-testid="invite-stepper-count"
+            aria-live="polite"
+            className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums text-center"
+          >
+            {guestCount} {guestCount === 1 ? 'pessoa' : 'pessoas'}{' '}
+            <span className="font-normal text-[#6B7280] dark:text-[#A1A1AA]">
+              (máx. {MAX_GUESTS_PER_TABLE})
+            </span>
           </span>
-        </span>
 
-        <button
-          type="button"
-          disabled={guestCount >= MAX_GUESTS_PER_TABLE}
-          onClick={() => {
-            setRemoveBlockedNotice(false);
-            onAddGuest();
-          }}
-          data-testid="invite-stepper-plus"
-          aria-label="Adicionar mais um convidado"
-          className="w-9 h-9 rounded-full bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] disabled:opacity-35 disabled:cursor-not-allowed text-[#EA1D2C] hover:bg-[#EA1D2C] hover:text-white hover:border-[#EA1D2C] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          <button
+            type="button"
+            disabled={guestCount >= MAX_GUESTS_PER_TABLE}
+            onClick={() => {
+              setRemoveBlockedNotice(false);
+              onAddGuest();
+            }}
+            data-testid="invite-stepper-plus"
+            aria-label="Adicionar mais um convidado"
+            className="w-9 h-9 rounded-full bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] disabled:opacity-35 disabled:cursor-not-allowed text-[#EA1D2C] hover:bg-[#EA1D2C] hover:text-white hover:border-[#EA1D2C] flex items-center justify-center transition-colors cursor-pointer shrink-0"
+          >
+            <Plus className="w-4 h-4" />
+          </button>
+        </div>
+      ) : (
+        <div
+          data-testid="invite-guest-readonly-count"
+          className="px-3 py-2 rounded-xl bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums flex items-center justify-between"
         >
-          <Plus className="w-4 h-4" />
-        </button>
-      </div>
+          <span>
+            Mesa para {guestCount} {guestCount === 1 ? 'pessoa' : 'pessoas'}
+          </span>
+          <span className="text-[11px] font-normal text-[#6B7280] dark:text-[#A1A1AA]">
+            Apenas o anfitrião altera vagas
+          </span>
+        </div>
+      )}
 
-      {removeBlockedNotice && (
+      {removeBlockedNotice && isHostSession && (
         <p className="text-[11px] text-amber-700 dark:text-amber-300 px-1">
           Todos os convidados já têm itens na comanda — remova o pedido antes de tirar alguém da mesa.
         </p>
       )}
 
-      {/* Editable Guests List (smooth internal scroll for 6..10 guests) */}
+      {/* Guests List (Host edits names/restrictions; Guests see read-only list & edit ONLY own restrictions) */}
       <ul
         className={`space-y-2 ${
           guestCount >= 6 ? 'max-h-52 overflow-y-auto pr-1' : ''
         }`}
       >
         {tableGuests.map((guest, index) => {
-          const isExpanded = expandedGuestId === guest.id;
+          const permissions = canModifyGuestInInviteModal(
+            guest,
+            lockedGuestId,
+            isHostSession
+          );
+          const isExpanded =
+            permissions.canEditRestrictions && expandedGuestId === guest.id;
           const hasName = guest.name.trim().length > 0;
-          const initials = getGuestInitials(guest.name);
-          const accessibleLabel = getGuestDisplayLabel(guest, index);
+          const initials = getDisplayGuestInitials(guest, lockedGuestId);
+          const displayLabel = getDisplayGuestName(guest, lockedGuestId, index);
+          const isSelf = guest.id === lockedGuestId;
           return (
             <li
               key={guest.id}
@@ -159,12 +187,12 @@ export function TableInvitePanel({
                 <span
                   aria-hidden="true"
                   className={`w-8 h-8 rounded-full text-[11px] font-bold flex items-center justify-center shrink-0 ${
-                    guest.isHost
+                    isSelf
                       ? 'bg-[#EA1D2C] text-white'
                       : 'bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#F4F4F5]'
                   }`}
                 >
-                  {hasName ? (
+                  {initials ? (
                     initials
                   ) : (
                     <User
@@ -174,21 +202,7 @@ export function TableInvitePanel({
                   )}
                 </span>
 
-                {guest.isHost ? (
-                  <div className="flex-1 min-w-0">
-                    <p className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                      {accessibleLabel}{' '}
-                      <span className="text-[11px] font-normal text-[#6B7280] dark:text-[#A1A1AA]">
-                        (titular)
-                      </span>
-                    </p>
-                    {guest.restrictions.length > 0 && (
-                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400 truncate">
-                        {guest.restrictions.join(' · ')}
-                      </p>
-                    )}
-                  </div>
-                ) : (
+                {permissions.canEditName ? (
                   <div className="flex-1 min-w-0">
                     <label htmlFor={`guest-name-${guest.id}`} className="sr-only">
                       Nome do participante {index + 1}
@@ -214,9 +228,20 @@ export function TableInvitePanel({
                       </p>
                     )}
                   </div>
+                ) : (
+                  <div className="flex-1 min-w-0">
+                    <p className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] truncate">
+                      {displayLabel}
+                    </p>
+                    {guest.restrictions.length > 0 && (
+                      <p className="text-[11px] text-emerald-700 dark:text-emerald-400 truncate">
+                        {guest.restrictions.join(' · ')}
+                      </p>
+                    )}
+                  </div>
                 )}
 
-                {!guest.isHost && (
+                {permissions.canEditRestrictions && (
                   <button
                     type="button"
                     onClick={() =>
@@ -225,7 +250,7 @@ export function TableInvitePanel({
                       )
                     }
                     aria-expanded={isExpanded}
-                    aria-label={`Restrições alimentares de ${accessibleLabel}`}
+                    aria-label={`Restrições alimentares de ${displayLabel}`}
                     data-testid={`guest-restriction-toggle-${guest.id}`}
                     className={`h-8 px-2.5 rounded-lg border text-[11px] font-medium inline-flex items-center gap-1 transition-colors cursor-pointer shrink-0 whitespace-nowrap ${
                       isExpanded || guest.restrictions.length > 0
@@ -243,11 +268,11 @@ export function TableInvitePanel({
                 )}
               </div>
 
-              {!guest.isHost && isExpanded && (
+              {isExpanded && (
                 <div
                   className="flex flex-wrap gap-1.5 pt-1.5 border-t border-[#E8E6E1] dark:border-[#27272A]"
                   role="group"
-                  aria-label={`Escolher restrições de ${accessibleLabel}`}
+                  aria-label={`Escolher restrições de ${displayLabel}`}
                 >
                   {DIETARY_RESTRICTIONS.map((restriction) => {
                     const active = guest.restrictions.includes(restriction);
@@ -274,8 +299,12 @@ export function TableInvitePanel({
         })}
       </ul>
 
-      {/* Action Buttons: Copy Real ?mesa= Link + Open as Guest */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+      {/* Action Buttons: Copy Real ?mesa= Link (+ Host-only Open as Guest) */}
+      <div
+        className={`grid gap-2 ${
+          isHostSession ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
+        }`}
+      >
         <button
           type="button"
           onClick={handleCopyInviteLink}
@@ -298,15 +327,17 @@ export function TableInvitePanel({
           )}
         </button>
 
-        <button
-          type="button"
-          onClick={onOpenAsGuest}
-          data-testid="open-as-guest-btn"
-          className="h-11 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#1A1A1A]/40 dark:hover:border-[#F4F4F5]/40 text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
-        >
-          <UserPlus className="w-4 h-4 text-[#EA1D2C] shrink-0" aria-hidden="true" />
-          <span>Abrir como convidado</span>
-        </button>
+        {isHostSession && (
+          <button
+            type="button"
+            onClick={onOpenAsGuest}
+            data-testid="open-as-guest-btn"
+            className="h-11 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#1A1A1A]/40 dark:hover:border-[#F4F4F5]/40 text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <UserPlus className="w-4 h-4 text-[#EA1D2C] shrink-0" aria-hidden="true" />
+            <span>Abrir como convidado</span>
+          </button>
+        )}
       </div>
 
       <p

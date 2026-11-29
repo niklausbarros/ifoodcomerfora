@@ -180,5 +180,84 @@ export function clearAllPersistedData(): PersistedJourneyState {
       // Ignore storage errors
     }
   }
+  clearSessionGuestLock();
   return { ...DEFAULT_JOURNEY_STATE };
 }
+
+export interface LockedSessionIdentity {
+  guestId: string;
+  isHost: boolean;
+}
+
+const SESSION_GUEST_PREFIX = 'ifood_session_guest_';
+
+export function getSessionGuestStorageKey(reservationCode: string): string {
+  return `${SESSION_GUEST_PREFIX}${reservationCode.trim()}`;
+}
+
+export function loadSessionGuestLock(
+  reservationCode: string
+): LockedSessionIdentity | null {
+  if (typeof window === 'undefined' || !reservationCode.trim()) return null;
+  try {
+    const raw = window.sessionStorage.getItem(
+      getSessionGuestStorageKey(reservationCode)
+    );
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<LockedSessionIdentity>;
+    if (
+      parsed &&
+      typeof parsed.guestId === 'string' &&
+      parsed.guestId.trim().length > 0 &&
+      typeof parsed.isHost === 'boolean'
+    ) {
+      return {
+        guestId: parsed.guestId,
+        isHost: parsed.isHost,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function saveSessionGuestLock(
+  reservationCode: string,
+  identity: LockedSessionIdentity
+): void {
+  if (typeof window === 'undefined' || !reservationCode.trim()) return;
+  try {
+    window.sessionStorage.setItem(
+      getSessionGuestStorageKey(reservationCode),
+      JSON.stringify(identity)
+    );
+  } catch {
+    // Ignore storage quota or sandbox errors
+  }
+}
+
+export function clearSessionGuestLock(reservationCode?: string): void {
+  if (typeof window === 'undefined') return;
+  try {
+    if (reservationCode && reservationCode.trim()) {
+      window.sessionStorage.removeItem(
+        getSessionGuestStorageKey(reservationCode)
+      );
+      return;
+    }
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i);
+      if (key && key.startsWith(SESSION_GUEST_PREFIX)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      window.sessionStorage.removeItem(key);
+    }
+  } catch {
+    // Ignore storage errors
+  }
+}
+

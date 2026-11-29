@@ -15,7 +15,11 @@ import type {
   OrderItem,
   Reservation,
 } from '../types/journey.ts';
-import { getGuestInitials, MAX_GUESTS_PER_TABLE } from '../utils/metrics.ts';
+import {
+  getGuestInitials,
+  getSelectableWelcomeGuests,
+  MAX_GUESTS_PER_TABLE,
+} from '../utils/metrics.ts';
 
 interface GuestWelcomeModalProps {
   reservation: Reservation;
@@ -41,13 +45,17 @@ export function GuestWelcomeModal({
   const [customRestrictions, setCustomRestrictions] = useState<DietaryRestriction[]>([]);
 
   const totalItemsCount = orderItems.reduce((sum, item) => sum + item.quantity, 0);
-  const namedGuests = reservation.tableGuests.filter((g) => g.name.trim().length > 0);
+  // NEVER list the reservation Host/Titular as a selectable option for invited guests
+  const namedGuests = getSelectableWelcomeGuests(reservation.tableGuests);
   const openBlankSlots = reservation.tableGuests.filter(
     (g) => !g.isHost && g.name.trim().length === 0
   );
   const firstBlankSlot = openBlankSlots[0] ?? null;
   const canAddCustom = reservation.tableGuests.length < MAX_GUESTS_PER_TABLE;
-  const shouldRenderNameForm = Boolean(firstBlankSlot) || showCustomForm;
+  const shouldRenderNameForm =
+    Boolean(firstBlankSlot) ||
+    showCustomForm ||
+    (namedGuests.length === 0 && canAddCustom);
 
   const toggleCustomRestriction = (restriction: DietaryRestriction) => {
     setCustomRestrictions((prev) =>

@@ -11,6 +11,7 @@ import {
   Ticket,
   Calendar,
   Users,
+  Lock,
   User,
 } from 'lucide-react';
 import { FEEDBACK_TAGS } from '../data/mockData.ts';
@@ -30,9 +31,10 @@ import {
   calculateTableSplit,
   computeTablePaymentStatus,
   formatBRL,
+  getDisplayGuestInitials,
+  getDisplayGuestName,
+  getDisplayGuestNameById,
   getGuestDisplayLabel,
-  getGuestDisplayLabelById,
-  getGuestInitials,
   getPaymentMethodLabel,
   resolveGuestCouponBasis,
 } from '../utils/metrics.ts';
@@ -41,7 +43,6 @@ import { PaymentSimulationCard } from './PaymentSimulationCard.tsx';
 interface Act3PostVisitProps {
   reservation: Reservation;
   activeGuestId: string;
-  onSelectActiveGuest: (guestId: string) => void;
   payFullTable: boolean;
   onTogglePayFullTable: (checked: boolean) => void;
   cloudSyncStatus: CloudSyncStatus;
@@ -79,7 +80,6 @@ function formatExpiryDate(daysFromNow: number): string {
 export function Act3PostVisit({
   reservation,
   activeGuestId,
-  onSelectActiveGuest,
   payFullTable,
   onTogglePayFullTable,
   cloudSyncStatus,
@@ -122,6 +122,12 @@ export function Act3PostVisit({
   const evaluatorIdx = evaluatorIdxRaw >= 0 ? evaluatorIdxRaw : 0;
   const evaluator = tableGuests[evaluatorIdx] ?? tableGuests[0];
   const evaluatorLabel = getGuestDisplayLabel(evaluator, evaluatorIdx);
+  const evaluatorDisplayName = getDisplayGuestName(
+    evaluator,
+    evaluator.id,
+    evaluatorIdx
+  );
+  const evaluatorInitials = getDisplayGuestInitials(evaluator, evaluator.id);
 
   const metrics = useMemo(
     () => calculateOrderMetrics(orderItems),
@@ -164,6 +170,15 @@ export function Act3PostVisit({
   );
 
   const { coveredByFullPayer, ownPayment } = couponBasis;
+  const coveredByFullPayerDisplayName = coveredByFullPayer
+    ? getDisplayGuestNameById(
+        tableGuests,
+        coveredByFullPayer.payerGuestId,
+        evaluator.id,
+        coveredByFullPayer.payerName,
+        { short: true }
+      )
+    : '';
   const isActiveGuestPaid = Boolean(coveredByFullPayer || ownPayment);
 
   const fullTablePayableAmount =
@@ -189,7 +204,7 @@ export function Act3PostVisit({
 
   const paymentBadgeLabel = useMemo(() => {
     if (coveredByFullPayer) {
-      return `Conta quitada por ${coveredByFullPayer.payerName}`;
+      return `Conta quitada por ${coveredByFullPayerDisplayName}`;
     }
     if (ownPayment) {
       if (ownPayment.method === 'pix') {
@@ -198,7 +213,7 @@ export function Act3PostVisit({
       return `Pago no ${ownPayment.cardLabel || 'Cartão •••• 4829'}`;
     }
     return null;
-  }, [coveredByFullPayer, ownPayment]);
+  }, [coveredByFullPayer, coveredByFullPayerDisplayName, ownPayment]);
 
   const handleCopyCoupon = (code: string) => {
     if (navigator.clipboard) {
@@ -254,56 +269,38 @@ export function Act3PostVisit({
         )}
       </div>
 
-      {/* Discreet Participant Switcher for Collaborative Tables */}
+      {/* Fixed Locked Identity Header (No profile switching allowed) */}
       {isCollaborative && !campaign && (
         <div
-          data-testid="act3-evaluator-switcher"
-          className="flex items-center justify-between gap-2 flex-wrap"
+          data-testid="act3-locked-identity-header"
+          className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B]"
         >
-          <span className="text-xs font-medium text-[#6B7280] dark:text-[#A1A1AA]">
-            {isActiveGuestPaid ? 'Quem está avaliando?' : 'Quem está pagando?'}
-          </span>
-          <div className="flex items-center gap-1.5 flex-wrap">
-            {tableGuests.map((guest, idx) => {
-              const selected = guest.id === evaluator.id;
-              const hasName = guest.name.trim().length > 0;
-              const guestLabel = getGuestDisplayLabel(guest, idx);
-              const guestPaid = paymentStatus.paidGuestIds.includes(guest.id);
-              return (
-                <button
-                  key={guest.id}
-                  type="button"
-                  onClick={() => onSelectActiveGuest(guest.id)}
-                  aria-pressed={selected}
-                  className={`h-8 px-2.5 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap ${
-                    selected
-                      ? 'bg-[#1A1A1A] text-white border-[#1A1A1A] dark:bg-[#F4F4F5] dark:text-[#0D0D0F] dark:border-[#F4F4F5]'
-                      : 'bg-white dark:bg-[#18181B] text-[#6B7280] dark:text-[#A1A1AA] border-[#E8E6E1] dark:border-[#27272A]'
-                  }`}
-                >
-                  <span className="text-[10px] font-bold opacity-80 inline-flex items-center">
-                    {hasName ? (
-                      getGuestInitials(guest.name)
-                    ) : (
-                      <User className="w-3 h-3" aria-hidden="true" />
-                    )}
-                  </span>
-                  <span>{guestLabel}</span>
-                  {guestPaid && (
-                    <span
-                      className={`text-[10px] font-bold ${
-                        selected
-                          ? 'text-emerald-300 dark:text-emerald-700'
-                          : 'text-emerald-600 dark:text-emerald-400'
-                      }`}
-                    >
-                      ✓
-                    </span>
-                  )}
-                </button>
-              );
-            })}
+          <div className="flex items-center gap-2.5 min-w-0">
+            <span
+              aria-hidden="true"
+              className="w-7 h-7 rounded-lg bg-[#EA1D2C] text-white text-[10px] font-bold flex items-center justify-center shrink-0"
+            >
+              {evaluatorInitials || (
+                <User className="w-3.5 h-3.5" aria-hidden="true" />
+              )}
+            </span>
+            <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA] truncate">
+              Sua conta e avaliação:{' '}
+              <strong
+                data-testid="act3-locked-identity-name"
+                className="text-[#1A1A1A] dark:text-[#F4F4F5]"
+              >
+                {evaluatorDisplayName}
+              </strong>
+            </p>
           </div>
+          <span
+            title="Sessão protegida neste aparelho"
+            className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700 dark:text-emerald-400 shrink-0 whitespace-nowrap"
+          >
+            <Lock className="w-3 h-3" aria-hidden="true" />
+            <span>Travado</span>
+          </span>
         </div>
       )}
 
@@ -322,7 +319,7 @@ export function Act3PostVisit({
                 data-testid="act3-payable-label"
                 className="text-xs font-semibold text-emerald-700 dark:text-emerald-400"
               >
-                Conta quitada por {coveredByFullPayer.payerName}
+                Conta quitada por {coveredByFullPayerDisplayName}
               </p>
               <p
                 data-testid="act3-payable-amount"
@@ -383,13 +380,13 @@ export function Act3PostVisit({
                 </p>
               </div>
             ) : (
-              <div className="flex items-center gap-4 flex-wrap">
+              <div className="flex items-center gap-3 flex-wrap">
                 <div>
                   <p
                     data-testid="act3-payable-label"
                     className="text-xs text-[#6B7280] dark:text-[#A1A1AA]"
                   >
-                    {evaluator.isHost ? 'Sua parte' : `Parte de ${evaluatorLabel}`}
+                    Sua parte
                   </p>
                   <p
                     data-testid="act3-payable-amount"
@@ -398,7 +395,7 @@ export function Act3PostVisit({
                     {formatBRL(individualShare)}
                   </p>
                 </div>
-                <div className="h-8 w-px bg-[#E8E6E1] dark:bg-[#27272A]" aria-hidden="true" />
+                <div className="hidden sm:block h-8 w-px bg-[#E8E6E1] dark:bg-[#27272A]" aria-hidden="true" />
                 <div>
                   <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA]">
                     Total da mesa ({metrics.totalItems}{' '}
@@ -455,10 +452,12 @@ export function Act3PostVisit({
               {orderItems.map((item, idx) => {
                 const ownerTag = item.sharedWithTable
                   ? `Mesa ÷${tableGuests.length}`
-                  : getGuestDisplayLabelById(
+                  : getDisplayGuestNameById(
                       tableGuests,
                       item.orderedByGuestId,
-                      item.orderedByName
+                      evaluator.id,
+                      item.orderedByName,
+                      { short: true }
                     );
                 return (
                   <li
@@ -502,11 +501,18 @@ export function Act3PostVisit({
             <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed tabular-nums">
               {split.byGuest.map((row, idx) => {
                 const rowPaid = paymentStatus.paidGuestIds.includes(row.guestId);
+                const rowDisplayName = getDisplayGuestNameById(
+                  tableGuests,
+                  row.guestId,
+                  evaluator.id,
+                  row.name,
+                  { short: true }
+                );
                 return (
                   <span key={row.guestId}>
                     {idx > 0 && ' • '}
                     <strong className="text-[#1A1A1A] dark:text-[#E4E4E7]">
-                      {row.name}:
+                      {rowDisplayName}:
                     </strong>{' '}
                     {formatBRL(row.individualTotal)}
                     {rowPaid && (
@@ -557,7 +563,7 @@ export function Act3PostVisit({
                 A conta da mesa já foi paga!
               </h2>
               <p className="text-xs text-emerald-800 dark:text-emerald-200 leading-relaxed tabular-nums">
-                <strong>{coveredByFullPayer.payerName}</strong> quitou o total da mesa (
+                <strong>{coveredByFullPayerDisplayName}</strong> quitou o total da mesa (
                 {formatBRL(coveredByFullPayer.amount)}) via{' '}
                 {getPaymentMethodLabel(coveredByFullPayer.method)}. Obrigado por nos
                 escolher — avalie nosso restaurante e ganhe seu cupomzinho!
@@ -586,12 +592,21 @@ export function Act3PostVisit({
                   className="px-3 py-2 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/50 text-[11px] text-emerald-800 dark:text-emerald-300 flex items-center flex-wrap gap-x-2 gap-y-1 tabular-nums"
                 >
                   <span className="font-semibold">Já pagaram:</span>
-                  {alreadyPaidOthers.map((g) => (
-                    <span key={g.guestId} className="inline-flex items-center gap-1 font-medium">
-                      {g.name} ({formatBRL(g.payment?.amount ?? g.shareAmount)}){' '}
-                      <strong>Pago ✓</strong>
-                    </span>
-                  ))}
+                  {alreadyPaidOthers.map((g) => {
+                    const payerDisplay = getDisplayGuestNameById(
+                      tableGuests,
+                      g.guestId,
+                      evaluator.id,
+                      g.name,
+                      { short: true }
+                    );
+                    return (
+                      <span key={g.guestId} className="inline-flex items-center gap-1 font-medium">
+                        {payerDisplay} ({formatBRL(g.payment?.amount ?? g.shareAmount)}){' '}
+                        <strong>Pago ✓</strong>
+                      </span>
+                    );
+                  })}
                 </div>
               )}
 
@@ -726,9 +741,7 @@ export function Act3PostVisit({
             {/* 5 Large Clickable Stars */}
             <div className="space-y-2.5">
               <h2 className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                {isCollaborative && !evaluator.isHost
-                  ? `Como foi a experiência pra ${evaluatorLabel}?`
-                  : 'Como foi sua experiência?'}
+                Como foi sua experiência?
               </h2>
               <div
                 className="grid grid-cols-5 gap-2"

@@ -26,6 +26,7 @@ import {
 } from '../data/spGeo.ts';
 import {
   DEFAULT_JOURNEY_STATE,
+  getSessionGuestStorageKey,
   sanitizeJourneyStateForStorage,
 } from './storage.ts';
 import {
@@ -41,13 +42,19 @@ import {
   calculateReturnEconomics,
   calculateTableEconomicsSummary,
   calculateTableSplit,
+  canEditOrderItem,
+  canModifyGuestInInviteModal,
   computeTablePaymentStatus,
   formatBRL,
   generateReservationCode,
   getCircadianModeFromHour,
+  getDisplayGuestInitials,
+  getDisplayGuestName,
+  getDisplayGuestNameById,
   getGuestDisplayLabel,
   getGuestInitials,
   getPaymentMethodLabel,
+  getSelectableWelcomeGuests,
   MAX_GUESTS_PER_TABLE,
   removeLastIdleGuest,
   resolveGuestCouponBasis,
@@ -90,10 +97,17 @@ import {
   FIREBASE_DB_URL,
   getCloudOrderItemKey,
   mergeVisitHistory,
+  parseAllCloudTables,
   parseCloudTablePayload,
   parseCloudVisitHistory,
   sanitizeRtdbKey,
 } from '../services/tableSync.ts';
+import {
+  buildBiCsvContent,
+  classifyTagSentiment,
+  computeBiAnalytics,
+  filterBiDetailRows,
+} from './biAnalytics.ts';
 
 test('geographic dictionary integrity: >= 42 SP/Grande SP poles with valid coordinates', () => {
   assert.ok(
@@ -1755,6 +1769,342 @@ test('22. Simulated payments & Firebase paymentsMap sync: partial vs full settle
   const sigAfterPay = computeTableSyncSignature(guests, orderItems, [], [hostFullCard]);
   assert.notEqual(sigBeforePay, sigAfterPay);
 });
+
+test('23. Executive BI Analytics: parseAllCloudTables, non-doubled GMV, PLG, Sommelier margin lever, CRM ROI, filters & Excel UTF-8 BOM CSV', () => {
+  const restA = RESTAURANTS[0];
+  const restB = RESTAURANTS[25];
+
+  const tableAPayload = buildCloudTablePayload(
+    {
+      code: 'IFD-7001',
+      restaurantId: restA.id,
+      restaurantName: restA.name,
+      neighborhood: restA.neighborhood,
+      cuisine: restA.cuisine,
+      dateIso: '2026-11-28',
+      dateLabel: '28/11',
+      timeSlot: '20:00',
+      mealPeriod: 'jantar',
+      guests: 2,
+      seatingArea: 'Principal',
+      specialNote: '',
+      bookingBenefit: getBookingBenefitForRestaurant(restA, 'jantar'),
+      restrictions: [],
+      tableGuests: [
+        { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+        { id: 'guest-2', name: 'Emanuel', isHost: false, restrictions: [] },
+      ],
+      createdAt: '2026-11-28T19:00:00.000Z',
+    },
+    [
+      {
+        menuItemId: 101,
+        name: 'Prato Principal A',
+        category: 'Destaque',
+        price: 120,
+        quantity: 1,
+        viaUpsellIA: false,
+        orderedByGuestId: 'host',
+        orderedByName: 'Você',
+        sharedWithTable: false,
+      },
+      {
+        menuItemId: 102,
+        name: 'Vinho Sugerido IA',
+        category: 'Bebida',
+        price: 80,
+        quantity: 1,
+        viaUpsellIA: true,
+        orderedByGuestId: 'guest-2',
+        orderedByName: 'Emanuel',
+        sharedWithTable: false,
+      },
+    ],
+    [
+      {
+        guestId: 'host',
+        guestName: 'Você',
+        rating: 5,
+        tags: ['Comida deliciosa', 'Ótimo atendimento'],
+        isDetractor: false,
+        paidAmount: 200,
+        couponCode: 'PROMO5A',
+        discountPercent: 15,
+        maxDiscountCap: 55,
+        estimatedIncrementalRevenue: 170,
+        message: 'Excelente!',
+        createdAt: '2026-11-28T20:10:00.000Z',
+      },
+      {
+        guestId: 'guest-2',
+        guestName: 'Emanuel',
+        rating: 2,
+        tags: ['Muito barulho', 'Demorou muito'],
+        isDetractor: true,
+        paidAmount: 0,
+        couponCode: 'RECUP2A',
+        discountPercent: 20,
+        maxDiscountCap: 45,
+        estimatedIncrementalRevenue: 110,
+        message: 'Volte com 20% OFF!',
+        createdAt: '2026-11-28T20:15:00.000Z',
+      },
+    ],
+    [
+      {
+        id: 'pay-host-full',
+        payerGuestId: 'host',
+        payerName: 'Você',
+        scope: 'full',
+        method: 'credit_card',
+        amount: 200,
+        cardLabel: 'Mastercard •••• 4829',
+        paidAt: '2026-11-28T20:05:00.000Z',
+      },
+    ]
+  );
+
+  const tableBPayload = buildCloudTablePayload(
+    {
+      code: 'IFD-7002',
+      restaurantId: restB.id,
+      restaurantName: restB.name,
+      neighborhood: restB.neighborhood,
+      cuisine: restB.cuisine,
+      dateIso: '2026-11-28',
+      dateLabel: '28/11',
+      timeSlot: '12:30',
+      mealPeriod: 'almoco',
+      guests: 4,
+      seatingArea: 'Varanda',
+      specialNote: '',
+      bookingBenefit: getBookingBenefitForRestaurant(restB, 'almoco'),
+      restrictions: [],
+      tableGuests: [
+        { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+        { id: 'g2', name: 'Ana', isHost: false, restrictions: [] },
+        { id: 'g3', name: 'Bruno', isHost: false, restrictions: [] },
+        { id: 'g4', name: 'Carla', isHost: false, restrictions: [] },
+      ],
+      createdAt: '2026-11-28T12:00:00.000Z',
+    },
+    [
+      {
+        menuItemId: 201,
+        name: 'Prato Executivo',
+        category: 'Prato',
+        price: 100,
+        quantity: 2,
+        viaUpsellIA: false,
+        orderedByGuestId: 'host',
+        orderedByName: 'Você',
+        sharedWithTable: false,
+      },
+      {
+        menuItemId: 202,
+        name: 'Pudim da Casa',
+        category: 'Sobremesa',
+        price: 40,
+        quantity: 1,
+        viaUpsellIA: false,
+        orderedByGuestId: 'g2',
+        orderedByName: 'Ana',
+        sharedWithTable: false,
+      },
+    ],
+    [],
+    [
+      {
+        id: 'pay-host-indiv',
+        payerGuestId: 'host',
+        payerName: 'Você',
+        scope: 'individual',
+        method: 'pix',
+        amount: 200,
+        paidAt: '2026-11-28T13:10:00.000Z',
+      },
+      {
+        id: 'pay-g2-indiv',
+        payerGuestId: 'g2',
+        payerName: 'Ana',
+        scope: 'individual',
+        method: 'pix',
+        amount: 40,
+        paidAt: '2026-11-28T13:12:00.000Z',
+      },
+    ]
+  );
+
+  const parsedTables = parseAllCloudTables({
+    'IFD-7001': tableAPayload,
+    'IFD-7002': tableBPayload,
+    corrupted: null,
+  });
+  assert.equal(parsedTables.length, 2);
+
+  // Include a duplicate history record matching tableA's PROMO5A to prove ZERO double-counting
+  const duplicateHistory = [
+    {
+      id: 'vis-dup-1',
+      restaurantId: restA.id,
+      restaurantName: restA.name,
+      neighborhood: restA.neighborhood,
+      reservationCode: 'IFD-7001',
+      guestName: 'Você',
+      date: '28/11 20:10',
+      createdAt: '2026-11-28T20:10:00.000Z',
+      rating: 5,
+      feedbackTags: ['Comida deliciosa'],
+      baseTicket: 120,
+      aiUpsellAmount: 80,
+      finalTicket: 200,
+      aiUpsellPercent: 67,
+      itemsCount: 2,
+      couponCode: 'PROMO5A',
+      discountPercent: 15,
+      maxCap: 55,
+    },
+  ];
+
+  const bi = computeBiAnalytics(parsedTables, duplicateHistory);
+
+  // 1. GMV = 200 (Table A full card, NOT doubled by Emanuel's review) + 240 (Table B two Pix payments) = 440
+  assert.equal(bi.kpis.gmvTotal, 440);
+  assert.equal(bi.kpis.totalTablesCount, 2);
+  assert.equal(bi.kpis.paidTablesCount, 2);
+  assert.equal(bi.kpis.avgTicketPerTable, 220);
+  assert.equal(bi.kpis.totalParticipants, 6);
+  assert.equal(bi.kpis.plgAvgParticipantsPerTable, 3);
+  assert.equal(bi.kpis.plgOrganicGuestsPerBooking, 2);
+
+  // 2. CRM metrics deduplicated: 2 unique reviews (5★ & 2★ -> avg 3.5★, 1 detractor intercepted)
+  assert.equal(bi.kpis.totalReviewsCount, 2);
+  assert.equal(bi.kpis.avgRating, 3.5);
+  assert.equal(bi.kpis.detractorsInterceptedCount, 1);
+  // ROI: (170 + 110) / (55 + 45) = 280 / 100 = 2.8x
+  assert.equal(bi.kpis.totalMaxCouponCost, 100);
+  assert.equal(bi.kpis.totalEstimatedIncrementalRevenue, 280);
+  assert.equal(bi.kpis.projectedRoiMultiple, 2.8);
+
+  // 3. Payment mix: 2 Pix + 1 Credit Card = 3 payments; 1 Full + 2 Individual
+  assert.equal(bi.paymentMix.totalPaymentsCount, 3);
+  const pixSlice = bi.paymentMix.byMethod.find((s) => s.key === 'pix');
+  const cardSlice = bi.paymentMix.byMethod.find((s) => s.key === 'credit_card');
+  assert.equal(pixSlice?.count, 2);
+  assert.equal(pixSlice?.amount, 240);
+  assert.equal(cardSlice?.count, 1);
+  assert.equal(cardSlice?.amount, 200);
+
+  // 4. Margin lever: total command = 440; AI wine (80) + Pudim (40) = 120 (27.3%)
+  assert.equal(bi.marginLever.totalCommandRevenue, 440);
+  assert.equal(bi.marginLever.sommelierAiRevenue, 80);
+  assert.equal(bi.marginLever.combinedLeverRevenue, 120);
+  assert.equal(bi.marginLever.combinedLeverPercent, 27.3);
+
+  // 5. Tag sentiment classification
+  assert.equal(classifyTagSentiment('Comida deliciosa'), 'positive');
+  assert.equal(classifyTagSentiment('Muito barulho'), 'alert');
+  assert.equal(classifyTagSentiment('Demorou muito'), 'alert');
+
+  // 6. Table filters
+  assert.equal(filterBiDetailRows(bi.rows, 'all').length, 3);
+  assert.equal(filterBiDetailRows(bi.rows, 'paid').length, 3);
+  assert.equal(filterBiDetailRows(bi.rows, 'detractors').length, 1);
+  assert.equal(filterBiDetailRows(bi.rows, 'detractors')[0].couponCode, 'RECUP2A');
+
+  // 7. Excel UTF-8 BOM + semicolon CSV export
+  const csv = buildBiCsvContent(bi.rows);
+  assert.ok(csv.startsWith('\uFEFF'), 'CSV must start with UTF-8 BOM for Excel accents');
+  const csvLines = csv.slice(1).trim().split('\r\n');
+  assert.equal(csvLines.length, 4, 'Header + 3 detail rows');
+  assert.ok(csvLines[0].includes('Código da Mesa;Restaurante;Bairro;'));
+  assert.ok(csv.includes('RECUP2A'));
+  assert.ok(csv.includes('200,00'));
+});
+
+test('24. Session-locked collaborative profiles: perspective-aware names, host exclusion in welcome modal, owner-only comanda edits, and invite modal permissions', () => {
+  // 1. Session storage key format
+  assert.equal(getSessionGuestStorageKey('IFD-9021'), 'ifood_session_guest_IFD-9021');
+
+  const guests = [
+    { id: 'host', name: 'Você', isHost: true, restrictions: [] },
+    { id: 'guest-2', name: 'Carlos', isHost: false, restrictions: [] },
+    { id: 'guest-3', name: 'Marina', isHost: false, restrictions: ['Vegano' as const] },
+    { id: 'guest-4', name: '', isHost: false, restrictions: [] },
+  ];
+
+  // 2. Host perspective (lockedGuestId = 'host')
+  assert.equal(getDisplayGuestName(guests[0], 'host', 0), 'Você (titular)');
+  assert.equal(getDisplayGuestName(guests[0], 'host', 0, { short: true }), 'Você');
+  assert.equal(getDisplayGuestInitials(guests[0], 'host'), 'VO');
+  assert.equal(getDisplayGuestName(guests[1], 'host', 1), 'Carlos');
+  assert.equal(getDisplayGuestName(guests[2], 'host', 2), 'Marina');
+  assert.equal(getDisplayGuestName(guests[3], 'host', 3), 'Convidado 4');
+
+  // 3. Guest perspective (lockedGuestId = 'guest-2' / Carlos) — NEVER sees "Você" for the Host!
+  assert.equal(getDisplayGuestName(guests[0], 'guest-2', 0), 'Anfitrião');
+  assert.equal(getDisplayGuestName(guests[0], 'guest-2', 0, { short: true }), 'Anfitrião');
+  assert.equal(getDisplayGuestInitials(guests[0], 'guest-2'), 'AN');
+  assert.equal(getDisplayGuestName(guests[1], 'guest-2', 1), 'Carlos (você)');
+  assert.equal(getDisplayGuestName(guests[1], 'guest-2', 1, { short: true }), 'Carlos');
+  assert.equal(getDisplayGuestInitials(guests[1], 'guest-2'), 'CA');
+  assert.equal(getDisplayGuestName(guests[2], 'guest-2', 2), 'Marina');
+  assert.equal(getDisplayGuestInitials(guests[2], 'guest-2'), 'MA');
+  assert.equal(getDisplayGuestName(guests[3], 'guest-2', 3), 'Convidado 4');
+
+  // By-ID lookup for payments/orders also maps host's raw 'Você' to 'Anfitrião' on Carlos's device
+  assert.equal(
+    getDisplayGuestNameById(guests, 'host', 'guest-2', 'Você', { short: true }),
+    'Anfitrião'
+  );
+  assert.equal(
+    getDisplayGuestNameById([], 'host', 'guest-2', 'Você', { short: true }),
+    'Anfitrião'
+  );
+  assert.equal(
+    getDisplayGuestNameById(guests, 'guest-2', 'guest-2', 'Carlos', { short: true }),
+    'Carlos'
+  );
+
+  // 4. GuestWelcomeModal NEVER lists the Host as a selectable option
+  const selectable = getSelectableWelcomeGuests(guests);
+  assert.deepEqual(
+    selectable.map((g) => g.id),
+    ['guest-2', 'guest-3']
+  );
+  assert.ok(!selectable.some((g) => g.isHost));
+
+  // 5. Comanda ownership guard: Carlos can ONLY edit Carlos's items, never Host's or Marina's
+  const hostItem = { orderedByGuestId: 'host' };
+  const carlosItem = { orderedByGuestId: 'guest-2' };
+  const marinaItem = { orderedByGuestId: 'guest-3' };
+  assert.equal(canEditOrderItem(carlosItem, 'guest-2'), true);
+  assert.equal(canEditOrderItem(hostItem, 'guest-2'), false);
+  assert.equal(canEditOrderItem(marinaItem, 'guest-2'), false);
+  assert.equal(canEditOrderItem(hostItem, 'host'), true);
+  assert.equal(canEditOrderItem(carlosItem, 'host'), false);
+
+  // 6. Invite modal permissions: Guest can ONLY edit their own restrictions (no renaming, no editing others)
+  assert.deepEqual(canModifyGuestInInviteModal(guests[0], 'guest-2', false), {
+    canEditName: false,
+    canEditRestrictions: false,
+  });
+  assert.deepEqual(canModifyGuestInInviteModal(guests[1], 'guest-2', false), {
+    canEditName: false,
+    canEditRestrictions: true,
+  });
+  assert.deepEqual(canModifyGuestInInviteModal(guests[2], 'guest-2', false), {
+    canEditName: false,
+    canEditRestrictions: false,
+  });
+  // Host can edit guest names & guest restrictions
+  assert.deepEqual(canModifyGuestInInviteModal(guests[1], 'host', true), {
+    canEditName: true,
+    canEditRestrictions: true,
+  });
+});
+
+
 
 
 

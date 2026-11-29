@@ -40,6 +40,119 @@ export function getGuestDisplayLabelById(
   return cleanFallback || 'Você';
 }
 
+function isGenericVoceName(name: string): boolean {
+  const normalized = name.trim().toLocaleLowerCase('pt-BR');
+  return normalized === '' || normalized === 'você' || normalized === 'voce';
+}
+
+/**
+ * Perspective-aware participant display name based on the locked session guest.
+ * Never shows "Você" to refer to another participant: guests see "Anfitrião" for the host.
+ */
+export function getDisplayGuestName(
+  guest: Pick<TableGuest, 'id' | 'name' | 'isHost'>,
+  lockedGuestId: string,
+  index = 0,
+  options?: { short?: boolean }
+): string {
+  const clean = guest.name.trim();
+  const isSelf = guest.id === lockedGuestId;
+
+  if (isSelf) {
+    if (options?.short) {
+      if (guest.isHost) {
+        return isGenericVoceName(clean) ? 'Você' : clean;
+      }
+      return clean || `Convidado ${index + 1}`;
+    }
+    if (guest.isHost) {
+      return isGenericVoceName(clean) ? 'Você (titular)' : `${clean} (você)`;
+    }
+    const baseName = clean || `Convidado ${index + 1}`;
+    return `${baseName} (você)`;
+  }
+
+  // Another participant (never render "Você"!)
+  if (guest.isHost) {
+    return isGenericVoceName(clean) ? 'Anfitrião' : clean;
+  }
+  return clean || `Convidado ${index + 1}`;
+}
+
+export function getDisplayGuestInitials(
+  guest: Pick<TableGuest, 'id' | 'name' | 'isHost'>,
+  lockedGuestId: string
+): string {
+  const clean = guest.name.trim();
+  if (guest.id !== lockedGuestId && guest.isHost && isGenericVoceName(clean)) {
+    return 'AN';
+  }
+  if (guest.id === lockedGuestId && guest.isHost && isGenericVoceName(clean)) {
+    return 'VO';
+  }
+  return getGuestInitials(clean);
+}
+
+export function getDisplayGuestNameById(
+  tableGuests: TableGuest[],
+  guestId: string,
+  lockedGuestId: string,
+  fallbackName?: string,
+  options?: { short?: boolean }
+): string {
+  const idx = tableGuests.findIndex((g) => g.id === guestId);
+  if (idx >= 0) {
+    return getDisplayGuestName(tableGuests[idx], lockedGuestId, idx, options);
+  }
+  const cleanFallback = fallbackName?.trim() ?? '';
+  if (
+    guestId !== lockedGuestId &&
+    (guestId === 'host' || isGenericVoceName(cleanFallback))
+  ) {
+    return 'Anfitrião';
+  }
+  if (guestId === lockedGuestId) {
+    if (options?.short) {
+      return isGenericVoceName(cleanFallback) ? 'Você' : cleanFallback;
+    }
+    return isGenericVoceName(cleanFallback)
+      ? 'Você (titular)'
+      : `${cleanFallback} (você)`;
+  }
+  return cleanFallback || 'Participante';
+}
+
+export function canEditOrderItem(
+  orderItem: Pick<OrderItem, 'orderedByGuestId'>,
+  lockedGuestId: string
+): boolean {
+  return Boolean(lockedGuestId) && orderItem.orderedByGuestId === lockedGuestId;
+}
+
+export function canModifyGuestInInviteModal(
+  targetGuest: Pick<TableGuest, 'id' | 'isHost'>,
+  lockedGuestId: string,
+  isHostSession: boolean
+): { canEditName: boolean; canEditRestrictions: boolean } {
+  if (isHostSession) {
+    return {
+      canEditName: !targetGuest.isHost,
+      canEditRestrictions: !targetGuest.isHost,
+    };
+  }
+  return {
+    canEditName: false,
+    canEditRestrictions: targetGuest.id === lockedGuestId,
+  };
+}
+
+export function getSelectableWelcomeGuests(
+  tableGuests: TableGuest[]
+): TableGuest[] {
+  return tableGuests.filter((g) => !g.isHost && g.name.trim().length > 0);
+}
+
+
 export function buildInitialTableGuests(
   guestCount: number,
   hostRestrictions: DietaryRestriction[],
