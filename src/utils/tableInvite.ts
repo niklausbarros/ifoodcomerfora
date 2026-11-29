@@ -262,6 +262,8 @@ export interface TableInvitePayload {
   dateIso?: string;
   area?: SeatingArea;
   note?: string;
+  isBirthdayReservation?: boolean;
+  birthdayMaxCap?: number;
   guests: TableInviteGuestPayload[];
   items: TableInviteItemPayload[];
 }
@@ -275,6 +277,8 @@ interface CompactWirePayload {
   di?: string; // dateIso YYYY-MM-DD
   a?: SeatingArea;
   n?: string; // specialNote
+  b?: 1; // isBirthdayReservation
+  bc?: number; // birthdayMaxCap
   g: Array<[string, string, string?]>; // [id, name, restrictionCodes]
   i?: Array<[number, number, string, number?, number?]>; // [itemId, qty, guestId, shared 0|1, viaUpsell 0|1]
 }
@@ -315,6 +319,10 @@ export function encodeTableInvite(state: TableInvitePayload): string {
     ...(state.dateIso ? { di: state.dateIso } : {}),
     ...(state.area && state.area !== 'Principal' ? { a: state.area } : {}),
     ...(state.note ? { n: state.note.slice(0, 120) } : {}),
+    ...(state.isBirthdayReservation ? { b: 1 as const } : {}),
+    ...(state.isBirthdayReservation && state.birthdayMaxCap
+      ? { bc: state.birthdayMaxCap }
+      : {}),
     g: state.guests.slice(0, MAX_TABLE_GUESTS).map((guest, idx) => {
       const rCodes = guest.restrictions
         .map((r) => RESTRICTION_TO_CODE[r])
@@ -510,6 +518,17 @@ export function decodeTableInvite(encoded: string): TableInvitePayload | null {
           : typeof raw.note === 'string'
             ? raw.note
             : undefined,
+      ...(raw.b === 1 || raw.isBirthdayReservation === true
+        ? {
+            isBirthdayReservation: true,
+            birthdayMaxCap:
+              typeof raw.bc === 'number' && raw.bc > 0
+                ? raw.bc
+                : typeof raw.birthdayMaxCap === 'number' && raw.birthdayMaxCap > 0
+                  ? raw.birthdayMaxCap
+                  : 120,
+          }
+        : {}),
       guests,
       items,
     };
@@ -531,6 +550,12 @@ export function buildTableInvitePayloadFromState(
     dateIso: reservation.dateIso,
     area: reservation.seatingArea,
     note: reservation.specialNote || undefined,
+    ...(reservation.isBirthdayReservation
+      ? {
+          isBirthdayReservation: true,
+          birthdayMaxCap: reservation.birthdayMaxCap ?? 120,
+        }
+      : {}),
     guests: reservation.tableGuests.map((g) => ({
       id: g.id,
       name: g.name,
@@ -627,6 +652,12 @@ export function hydrateInvitePayload(
     bookingBenefit: getBookingBenefitForRestaurant(restaurant, resolvedPeriod),
     restrictions: [...hostRestrictions],
     tableGuests,
+    ...(payload.isBirthdayReservation && restaurant.birthdayFreeFor8
+      ? {
+          isBirthdayReservation: true,
+          birthdayMaxCap: payload.birthdayMaxCap ?? restaurant.birthdayMaxCap ?? 120,
+        }
+      : {}),
     createdAt: new Date().toISOString(),
   };
 

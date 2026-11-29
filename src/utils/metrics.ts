@@ -16,6 +16,113 @@ import type {
 } from '../types/journey.ts';
 
 export const MAX_GUESTS_PER_TABLE = 10;
+export const BIRTHDAY_GOAL_GUESTS = 8;
+export const DEFAULT_BIRTHDAY_MAX_CAP = 120;
+
+export function detectBirthdayIntent(query: string): boolean {
+  const normalized = String(query || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '');
+  return /\b(aniversario|aniversarios|aniversariante|niver|comemorar|comemoracao)\b/.test(
+    normalized
+  );
+}
+
+export interface BirthdayBenefitSummary {
+  isActive: boolean;
+  confirmedGuests: number;
+  targetGuests: number;
+  remainingGuests: number;
+  isGoalReached: boolean;
+  maxCap: number;
+  hostGuestId: string;
+  hostGrossShare: number;
+  discountAmount: number;
+  hostNetShare: number;
+  netTableTotal: number;
+  payingGuestsCount: number;
+  payingGuestsGrossRevenue: number;
+  courtesyShareOfTablePercent: number;
+}
+
+export function calculateBirthdayBenefitSummary(params: {
+  isBirthdayReservation?: boolean;
+  restaurantBirthdayEligible?: boolean;
+  birthdayMaxCap?: number;
+  tableGuests: TableGuest[];
+  split: TableSplitSummary;
+}): BirthdayBenefitSummary {
+  const isActive = Boolean(
+    params.isBirthdayReservation && params.restaurantBirthdayEligible
+  );
+  const confirmedGuests = Math.max(1, params.tableGuests.length);
+  const remainingGuests = Math.max(0, BIRTHDAY_GOAL_GUESTS - confirmedGuests);
+  const isGoalReached = isActive && confirmedGuests >= BIRTHDAY_GOAL_GUESTS;
+  const maxCap =
+    typeof params.birthdayMaxCap === 'number' && params.birthdayMaxCap > 0
+      ? params.birthdayMaxCap
+      : DEFAULT_BIRTHDAY_MAX_CAP;
+
+  const hostGuest =
+    params.tableGuests.find((g) => g.isHost) ?? params.tableGuests[0];
+  const hostGuestId = hostGuest?.id ?? 'host';
+  const hostRow =
+    params.split.byGuest.find((r) => r.guestId === hostGuestId) ??
+    params.split.byGuest.find((r) => r.isHost) ??
+    params.split.byGuest[0];
+  const hostGrossShare = Number(Math.max(0, hostRow?.totalShare ?? 0).toFixed(2));
+  const discountAmount = isGoalReached
+    ? Number(Math.min(maxCap, hostGrossShare).toFixed(2))
+    : 0;
+  const hostNetShare = Number(
+    Math.max(0, hostGrossShare - discountAmount).toFixed(2)
+  );
+  const netTableTotal = Number(
+    Math.max(0, params.split.tableTotal - discountAmount).toFixed(2)
+  );
+  const payingGuestsCount = Math.max(0, confirmedGuests - 1);
+  const payingGuestsGrossRevenue = Number(
+    Math.max(0, params.split.tableTotal - hostGrossShare).toFixed(2)
+  );
+  const courtesyShareOfTablePercent =
+    params.split.tableTotal > 0 && discountAmount > 0
+      ? Number(((discountAmount / params.split.tableTotal) * 100).toFixed(1))
+      : 0;
+
+  return {
+    isActive,
+    confirmedGuests,
+    targetGuests: BIRTHDAY_GOAL_GUESTS,
+    remainingGuests,
+    isGoalReached,
+    maxCap,
+    hostGuestId,
+    hostGrossShare,
+    discountAmount,
+    hostNetShare,
+    netTableTotal,
+    payingGuestsCount,
+    payingGuestsGrossRevenue,
+    courtesyShareOfTablePercent,
+  };
+}
+
+export function formatBirthdayDayMonthInput(raw: string): string {
+  const digits = String(raw || '').replace(/\D/g, '').slice(0, 4);
+  if (digits.length <= 2) return digits;
+  return `${digits.slice(0, 2)}/${digits.slice(2)}`;
+}
+
+export function isValidBirthdayDayMonth(value: string): boolean {
+  const match = value.trim().match(/^(\d{2})\/(\d{2})$/);
+  if (!match) return false;
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  if (month < 1 || month > 12 || day < 1) return false;
+  const maxDayByMonth = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  return day <= maxDayByMonth[month - 1];
+}
 
 export function getGuestDisplayLabel(
   guest: Pick<TableGuest, 'name' | 'isHost'>,
@@ -472,7 +579,8 @@ export function getPaymentMethodLabel(method: TablePaymentMethod): string {
 export function computeTablePaymentStatus(
   tablePayments: TablePaymentRecord[],
   tableGuests: TableGuest[],
-  split: TableSplitSummary
+  split: TableSplitSummary,
+  effectiveTableTotalOverride?: number
 ): TablePaymentStatusSummary {
   const guests: TableGuest[] =
     tableGuests.length > 0
@@ -513,9 +621,18 @@ export function computeTablePaymentStatus(
   const isFullySettled = Boolean(fullPayment) || allGuestsPaidIndividually;
   const isPartiallyPaid = !isFullySettled && paidGuestIds.length > 0;
 
+  const targetTableTotal =
+    typeof effectiveTableTotalOverride === 'number' &&
+    Number.isFinite(effectiveTableTotalOverride)
+      ? Math.max(0, effectiveTableTotalOverride)
+      : split.tableTotal;
+
   const remainingTableAmount = isFullySettled
     ? 0
-    : Math.max(0, Number((split.tableTotal - alreadyPaidByIndividuals).toFixed(2)));
+    : Math.max(
+        0,
+        Number((targetTableTotal - alreadyPaidByIndividuals).toFixed(2))
+      );
 
   return {
     fullPayment,

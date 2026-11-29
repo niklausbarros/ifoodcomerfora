@@ -1,4 +1,5 @@
 import { useState, useMemo } from 'react';
+import { motion } from 'motion/react';
 import {
   CheckCircle2,
   Plus,
@@ -18,8 +19,11 @@ import {
   UserPlus,
   X,
   Lock,
+  Share2,
+  Check,
+  CreditCard,
 } from 'lucide-react';
-import { getMenuByRestaurantId } from '../data/mockData.ts';
+import { getMenuByRestaurantId, getRestaurantById } from '../data/mockData.ts';
 import type {
   CloudSyncStatus,
   DietaryRestriction,
@@ -33,6 +37,7 @@ import type {
 } from '../types/journey.ts';
 import { getItemRestrictionViolations } from '../utils/dietary.ts';
 import {
+  calculateBirthdayBenefitSummary,
   calculateOrderMetrics,
   calculateTableSplit,
   canEditOrderItem,
@@ -43,6 +48,7 @@ import {
   getGuestDisplayLabel,
   getPaymentMethodLabel,
 } from '../utils/metrics.ts';
+import { buildTableInviteLink } from '../utils/tableInvite.ts';
 import { SommelierSheet } from './SommelierSheet.tsx';
 import { TableInvitePanel } from './TableInvitePanel.tsx';
 
@@ -78,6 +84,7 @@ interface Act2InHallProps {
   onDismissJoinedGuestNotice: () => void;
   cloudSyncStatus: CloudSyncStatus;
   tablePayments: TablePaymentRecord[];
+  onConfirmAndSendOrder: () => Promise<void>;
   onProceedToCheckout: () => void;
 }
 
@@ -114,6 +121,7 @@ export function Act2InHall({
   onDismissJoinedGuestNotice,
   cloudSyncStatus,
   tablePayments,
+  onConfirmAndSendOrder,
   onProceedToCheckout,
 }: Act2InHallProps) {
   const [activeCategory, setActiveCategory] = useState<MenuCategory>('Destaque');
@@ -121,6 +129,9 @@ export function Act2InHall({
   const [hideIncompatible, setHideIncompatible] = useState(false);
   const [showComandaDrawer, setShowComandaDrawer] = useState(false);
   const [showInviteModal, setShowInviteModal] = useState(false);
+  const [orderSentScreenOpen, setOrderSentScreenOpen] = useState(false);
+  const [isSendingOrder, setIsSendingOrder] = useState(false);
+  const [copiedBirthdayLink, setCopiedBirthdayLink] = useState(false);
 
   const tableGuests: TableGuest[] = useMemo(
     () =>
@@ -171,6 +182,40 @@ export function Act2InHall({
   const split = useMemo(
     () => calculateTableSplit(orderItems, tableGuests),
     [orderItems, tableGuests]
+  );
+  const restaurant = useMemo(
+    () => getRestaurantById(reservation.restaurantId),
+    [reservation.restaurantId]
+  );
+  const birthdaySummary = useMemo(
+    () =>
+      calculateBirthdayBenefitSummary({
+        isBirthdayReservation: reservation.isBirthdayReservation,
+        restaurantBirthdayEligible: Boolean(restaurant?.birthdayFreeFor8),
+        birthdayMaxCap:
+          reservation.birthdayMaxCap ?? restaurant?.birthdayMaxCap,
+        tableGuests,
+        split,
+      }),
+    [
+      reservation.isBirthdayReservation,
+      reservation.birthdayMaxCap,
+      restaurant?.birthdayFreeFor8,
+      restaurant?.birthdayMaxCap,
+      tableGuests,
+      split,
+    ]
+  );
+  const birthdayProgressPct = Math.min(
+    100,
+    Math.round(
+      (birthdaySummary.confirmedGuests / birthdaySummary.targetGuests) * 100
+    )
+  );
+  const ownOrderedItems = useMemo(
+    () =>
+      orderItems.filter((item) => item.orderedByGuestId === activeGuest.id),
+    [orderItems, activeGuest.id]
   );
 
   const activeGuestSplit =
@@ -289,10 +334,323 @@ export function Act2InHall({
     : '';
   const isTablePaidLocked = Boolean(fullPayment);
 
+  const handleQuickShareBirthdayLink = () => {
+    const url = buildTableInviteLink(reservation, orderItems);
+    if (navigator.clipboard) {
+      navigator.clipboard.writeText(url).catch(() => {});
+    }
+    setCopiedBirthdayLink(true);
+    setTimeout(() => setCopiedBirthdayLink(false), 2200);
+  };
+
+  const handleConfirmSendOrder = async () => {
+    if (isSendingOrder || metrics.totalItems === 0) return;
+    setIsSendingOrder(true);
+    try {
+      await onConfirmAndSendOrder();
+    } finally {
+      setIsSendingOrder(false);
+    }
+    onCloseSommelierSheet();
+    setShowComandaDrawer(false);
+    setOrderSentScreenOpen(true);
+    if (typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  };
+
+  const renderBirthdayProgressCard = (testIdSuffix = '') => {
+    if (!birthdaySummary.isActive) return null;
+    const cardTestId = testIdSuffix
+      ? `birthday-progress-card-${testIdSuffix}`
+      : 'birthday-progress-card';
+
+    if (birthdaySummary.isGoalReached) {
+      return (
+        <div
+          role="status"
+          data-testid={cardTestId}
+          className="p-3.5 rounded-xl bg-emerald-50/90 dark:bg-emerald-950/40 border border-emerald-300 dark:border-emerald-800/80 space-y-2"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <p
+              data-testid="birthday-goal-reached"
+              className="text-xs font-bold text-emerald-900 dark:text-emerald-100 leading-snug"
+            >
+              🎉 Meta batida ({birthdaySummary.confirmedGuests}/
+              {birthdaySummary.targetGuests})! Conta do aniversariante por conta da casa (até R$ {birthdaySummary.maxCap}).
+            </p>
+          </div>
+          <div className="h-2 w-full rounded-full bg-emerald-200/80 dark:bg-emerald-900/60 overflow-hidden">
+            <div className="h-full w-full rounded-full bg-emerald-600 dark:bg-emerald-400 transition-all duration-500" />
+          </div>
+        </div>
+      );
+    }
+
+    return (
+      <div
+        data-testid={cardTestId}
+        className="p-3.5 rounded-xl bg-amber-50/90 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-900/60 space-y-2.5"
+      >
+        <div className="flex items-start justify-between gap-2">
+          <p className="text-xs font-bold text-amber-950 dark:text-amber-100 leading-snug">
+            🎂 Faltam {birthdaySummary.remainingGuests}{' '}
+            {birthdaySummary.remainingGuests === 1 ? 'pessoa' : 'pessoas'} na mesa para a conta do aniversariante ficar por conta da casa (até R$ {birthdaySummary.maxCap})
+          </p>
+          <span
+            data-testid="birthday-progress-counter"
+            className="text-[11px] font-extrabold text-amber-900 dark:text-amber-200 bg-white/80 dark:bg-[#0D0D0F]/70 border border-amber-200 dark:border-amber-900/60 px-2 py-0.5 rounded-md tabular-nums shrink-0"
+          >
+            {birthdaySummary.confirmedGuests}/{birthdaySummary.targetGuests}
+          </span>
+        </div>
+
+        <div className="h-2 w-full rounded-full bg-amber-200/70 dark:bg-amber-900/50 overflow-hidden">
+          <div
+            style={{ width: `${birthdayProgressPct}%` }}
+            className="h-full rounded-full bg-[#EA1D2C] transition-all duration-500"
+          />
+        </div>
+
+        <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={handleQuickShareBirthdayLink}
+            data-testid="birthday-quick-share-btn"
+            className="h-9 px-3 rounded-lg bg-[#EA1D2C] hover:bg-[#C81522] text-white text-[11px] font-semibold inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            {copiedBirthdayLink ? (
+              <>
+                <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Link copiado!</span>
+              </>
+            ) : (
+              <>
+                <Share2 className="w-3.5 h-3.5" aria-hidden="true" />
+                <span>Compartilhar link</span>
+              </>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowInviteModal(true)}
+            className="h-9 px-3 rounded-lg border border-amber-300 dark:border-amber-800/80 bg-white/80 dark:bg-[#18181B] text-[11px] font-semibold text-amber-950 dark:text-amber-200 hover:border-[#EA1D2C] inline-flex items-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+          >
+            <UserPlus className="w-3.5 h-3.5 text-[#EA1D2C]" aria-hidden="true" />
+            <span>Adicionar na mesa</span>
+          </button>
+        </div>
+      </div>
+    );
+  };
+
   const showFloatingSommelierPill =
+    !orderSentScreenOpen &&
     !isTablePaidLocked &&
     !sommelierSheetOpen &&
     (Boolean(sommelierRecommendation) || isLoadingSommelier);
+
+  // Intermediate Waiting State: "Pedido realizado — Aguardar" before going to Act 3 payment
+  if (orderSentScreenOpen && !isTablePaidLocked) {
+    return (
+      <section
+        aria-label="Pedido realizado — aguardando"
+        data-testid="order-sent-screen"
+        className="p-4 pb-10 space-y-5 flex-1 flex flex-col"
+      >
+        <div className="rounded-2xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] p-6 text-center space-y-4 transition-colors duration-500">
+          <div className="flex justify-center">
+            <motion.div
+              initial={{ scale: 0.55, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              transition={{ type: 'spring', stiffness: 320, damping: 20 }}
+              className="w-16 h-16 rounded-2xl bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800/70 flex items-center justify-center text-emerald-600 dark:text-emerald-400"
+            >
+              <CheckCircle2 className="w-9 h-9" aria-hidden="true" />
+            </motion.div>
+          </div>
+
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-center gap-2">
+              <span
+                className={`inline-flex items-center gap-1 text-[10px] font-medium px-2.5 py-0.5 rounded-full border ${
+                  cloudSyncStatus === 'cloud'
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/80 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300'
+                    : 'border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] text-[#6B7280] dark:text-[#A1A1AA]'
+                }`}
+              >
+                <span aria-hidden="true">
+                  {cloudSyncStatus === 'cloud' ? '🟢' : '⚪'}
+                </span>
+                <span>
+                  {cloudSyncStatus === 'cloud'
+                    ? 'Comanda sincronizada na nuvem'
+                    : 'Comanda registrada localmente'}
+                </span>
+              </span>
+            </div>
+            <h1 className="font-display text-2xl font-extrabold tracking-tight text-[#1A1A1A] dark:text-[#F4F4F5]">
+              Pedido realizado!
+            </h1>
+            <p className="text-sm text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed max-w-sm mx-auto">
+              Agora é só aguardar — seu pedido foi registrado na comanda da mesa. Aproveite a experiência e feche a conta quando terminar.
+            </p>
+          </div>
+
+          {birthdaySummary.isActive && (
+            <div className="text-left pt-1">
+              {renderBirthdayProgressCard('waiting')}
+            </div>
+          )}
+
+          {/* Participant's Ordered Items Summary */}
+          <div className="text-left rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+                <Receipt className="w-3.5 h-3.5 text-[#EA1D2C]" aria-hidden="true" />
+                <span>
+                  {isCollaborative
+                    ? `Seus itens pedidos (${activeGuestDisplayName})`
+                    : `Resumo do seu pedido (${metrics.totalItems})`}
+                </span>
+              </p>
+              <span className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                Mesa {reservation.code}
+              </span>
+            </div>
+
+            {ownOrderedItems.length > 0 ? (
+              <ul
+                data-testid="order-sent-own-items"
+                className="space-y-2 divide-y divide-[#E8E6E1]/70 dark:divide-[#27272A]"
+              >
+                {ownOrderedItems.map((item, idx) => (
+                  <li
+                    key={`${item.menuItemId}-${item.sharedWithTable ? 'sh' : 'in'}-${idx}`}
+                    className="pt-2 first:pt-0 flex items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="min-w-0">
+                      <span className="font-medium text-[#1A1A1A] dark:text-[#F4F4F5] block truncate">
+                        {item.quantity}x {item.name}
+                      </span>
+                      {item.sharedWithTable && (
+                        <span className="text-[10px] font-semibold text-[#EA1D2C]">
+                          Dividido com a mesa (÷{tableGuests.length})
+                        </span>
+                      )}
+                    </div>
+                    <span className="font-semibold tabular-nums text-[#1A1A1A] dark:text-[#F4F4F5] shrink-0">
+                      {formatBRL(item.price * item.quantity)}
+                    </span>
+                  </li>
+                ))}
+              </ul>
+            ) : (
+              <p className="text-xs text-[#6B7280] dark:text-[#A1A1AA]">
+                Outros participantes já lançaram itens nesta mesa. Você pode pedir mais itens a qualquer momento.
+              </p>
+            )}
+
+            {/* Live Updated Table Total */}
+            <div className="pt-3 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-1.5">
+              {isCollaborative && (
+                <div className="flex items-center justify-between text-xs text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                  <span>Sua parte na comanda</span>
+                  <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
+                    {formatBRL(activeGuestSplit?.totalShare ?? 0)}
+                  </strong>
+                </div>
+              )}
+              <div className="flex items-center justify-between text-sm tabular-nums">
+                <span className="font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                  Total da mesa (ao vivo)
+                </span>
+                <strong
+                  data-testid="order-sent-table-total"
+                  className="font-display text-lg font-extrabold text-[#EA1D2C]"
+                >
+                  {formatBRL(split.tableTotal)}
+                </strong>
+              </div>
+              {birthdaySummary.isGoalReached && birthdaySummary.discountAmount > 0 && (
+                <p className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-400 tabular-nums">
+                  🎂 Cortesia de aniversário aplicada no fechamento: -{formatBRL(birthdaySummary.discountAmount)} (líquido {formatBRL(birthdaySummary.netTableTotal)})
+                </p>
+              )}
+            </div>
+          </div>
+
+          {/* Two Clear Primary Actions */}
+          <div className="space-y-2.5 pt-1">
+            <button
+              type="button"
+              data-testid="order-more-items-btn"
+              onClick={() => setOrderSentScreenOpen(false)}
+              className="w-full h-12 rounded-xl border-2 border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#0D0D0F] hover:border-[#EA1D2C] text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <Utensils className="w-4 h-4 text-[#EA1D2C]" aria-hidden="true" />
+              <span>Pedir mais itens</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="go-to-payment-btn"
+              onClick={onProceedToCheckout}
+              className="w-full h-12 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+            >
+              <CreditCard className="w-4 h-4" aria-hidden="true" />
+              <span>Ir para o pagamento</span>
+              <ArrowRight className="w-4 h-4" aria-hidden="true" />
+            </button>
+          </div>
+        </div>
+
+        {/* Keep In-Hall Invite Modal accessible from the waiting screen too */}
+        {showInviteModal && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-label="Convidar amigos para a mesa"
+            data-testid="in-hall-invite-modal"
+            className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-xs p-0 sm:p-4"
+          >
+            <div className="max-w-md w-full max-h-[85vh] overflow-y-auto rounded-t-3xl sm:rounded-3xl bg-white dark:bg-[#18181B] border border-[#E8E6E1] dark:border-[#27272A] p-5 space-y-4 shadow-2xl">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display text-base font-bold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                  Convidar amigos pra mesa
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => setShowInviteModal(false)}
+                  aria-label="Fechar convite da mesa"
+                  className="w-9 h-9 rounded-full bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[#1A1A1A] dark:text-[#F4F4F5] hover:border-[#EA1D2C] flex items-center justify-center cursor-pointer"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+
+              <TableInvitePanel
+                reservation={reservation}
+                orderItems={orderItems}
+                lockedGuestId={activeGuest.id}
+                isHostSession={isHostSession}
+                onAddGuest={onAddGuest}
+                onRemoveGuest={onRemoveGuest}
+                onUpdateGuestName={onUpdateGuestName}
+                onToggleGuestRestriction={onToggleGuestRestriction}
+                onOpenAsGuest={() => {
+                  setShowInviteModal(false);
+                  onOpenAsGuest();
+                }}
+                title="Link vivo da mesa"
+              />
+            </div>
+          </div>
+        )}
+      </section>
+    );
+  }
 
   return (
     <section
@@ -434,6 +792,9 @@ export function Act2InHall({
               </span>
             </div>
           )}
+
+          {/* Viral 8/8 Birthday Goal Progress Bar (Synced Live via Firebase) */}
+          {renderBirthdayProgressCard()}
 
           {/* Locked Per-Device Session Identity + Read-Only Table Presence */}
           {isCollaborative && (
@@ -1029,16 +1390,32 @@ export function Act2InHall({
             </div>
             <button
               type="button"
-              disabled={!isTablePaidLocked && metrics.totalItems === 0}
-              onClick={onProceedToCheckout}
-              className={`h-12 px-5 rounded-xl text-white font-display font-semibold text-sm inline-flex items-center gap-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              data-testid={
+                isTablePaidLocked ? 'act2-rate-btn' : 'confirm-send-order-btn'
+              }
+              disabled={
+                (!isTablePaidLocked && metrics.totalItems === 0) ||
+                isSendingOrder
+              }
+              onClick={
+                isTablePaidLocked
+                  ? onProceedToCheckout
+                  : () => void handleConfirmSendOrder()
+              }
+              className={`h-12 px-4 rounded-xl text-white font-display font-semibold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                 isTablePaidLocked
                   ? 'bg-emerald-600 hover:bg-emerald-700'
                   : 'bg-[#EA1D2C] hover:bg-[#C81522]'
               }`}
             >
-              <span>{isTablePaidLocked ? 'Avaliar e cupom' : 'Fechar conta'}</span>
-              <ArrowRight className="w-4 h-4" aria-hidden="true" />
+              <span>
+                {isTablePaidLocked
+                  ? 'Avaliar e cupom'
+                  : isSendingOrder
+                    ? 'Enviando...'
+                    : 'Confirmar / Enviar pedido'}
+              </span>
+              <ArrowRight className="w-4 h-4 shrink-0" aria-hidden="true" />
             </button>
           </div>
         </div>

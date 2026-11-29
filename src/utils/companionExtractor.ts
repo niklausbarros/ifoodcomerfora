@@ -271,6 +271,21 @@ const STATIC_FORBIDDEN_WORDS = new Set<string>([
   // Pronouns, articles, prepositions, verbs
   'eu',
   'nos',
+  'na',
+  'no',
+  'nas',
+  'em',
+  'de',
+  'do',
+  'da',
+  'dos',
+  'das',
+  'para',
+  'pra',
+  'pro',
+  'pros',
+  'pras',
+  'ate',
   'eles',
   'elas',
   'meu',
@@ -541,7 +556,7 @@ export function extractCompanionsFromQuery(query: string): ExtractedCompanion[] 
   // - eu e|eu, [o/a/os/as]
   // Require whitespace after optional articles so "com amigos" NEVER splits into "com a" + "migos".
   const clauseRegex =
-    /(?:^|[\s,;.!?])(?:(?:levar|convidar|chamar|encontrar|surpreender|homenagear)\s+(?:(?:o|a|os|as)\s+)?|(?:(?:ir|sair|jantar|almo[cç]ar|comer|comemorar|celebrar)\s+)?com\s+(?:(?:o|a|os|as)\s+)?|(?:anivers[aá]rio|niver)\s+(?:(?:do|da|dos|das|de)\s+)?|eu\s*(?:,|e)\s+(?:(?:o|a|os|as)\s+)?)(.+?)(?=(?:\s+(?:para|pra|pro|pros|pras|no|na|nas|nos|em|hoje|amanh[aã]|at[eé]|por|jantar|almo[cç]ar|almo[cç]o|comer|beber|perto|aqui|[aà]s)\b|[.!?;]|$))/gi;
+    /(?:^|[\s,;.!?])(?:(?:levar|convidar|chamar|encontrar|surpreender|homenagear)\s+(?:(?:o|a|os|as)\s+)?|(?:(?:ir|sair|jantar|almo[cç]ar|comer|comemorar|celebrar)\s+)?com\s+(?:(?:o|a|os|as)\s+)?|(?:anivers[aá]rio|niver)\s+(?:do|da|dos|das|de)\s+|eu\s*(?:,|e)\s+(?:(?:o|a|os|as)\s+)?)(.+?)(?=(?:\s+(?:para|pra|pro|pros|pras|no|na|nas|nos|em|hoje|amanh[aã]|at[eé]|por|jantar|almo[cç]ar|almo[cç]o|comer|beber|perto|aqui|[aà]s)\b|[.!?;]|$))/gi;
 
   let clauseMatch: RegExpExecArray | null;
   while ((clauseMatch = clauseRegex.exec(query)) !== null) {

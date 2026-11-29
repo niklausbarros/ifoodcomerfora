@@ -45,6 +45,10 @@ import {
   mergeExtractedCompanions,
 } from '../utils/companionExtractor.ts';
 import { detectMealIntent } from '../utils/mealIntent.ts';
+import {
+  DEFAULT_BIRTHDAY_MAX_CAP,
+  detectBirthdayIntent,
+} from '../utils/metrics.ts';
 import { LocationSelectorModal } from './LocationSelectorModal.tsx';
 import {
   ReservationModal,
@@ -120,6 +124,10 @@ export function Act1Discovery({
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
   const resultsRef = useRef<HTMLDivElement>(null);
   const wasSearchingRef = useRef(false);
+  const isBirthdaySearch = useMemo(
+    () => detectBirthdayIntent(searchQuery),
+    [searchQuery]
+  );
 
   const nearbyRestaurants = useMemo(() => {
     if (!activeLocation) return [];
@@ -244,6 +252,21 @@ export function Act1Discovery({
                   </p>
                   <p className="text-[11px] text-emerald-900/80 dark:text-emerald-200/80 leading-relaxed">
                     {reservation.bookingBenefit.rule}
+                  </p>
+                </div>
+              )}
+
+              {reservation.isBirthdayReservation && (
+                <div
+                  data-testid="confirmed-birthday-benefit"
+                  className="p-3 rounded-xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/60 space-y-0.5"
+                >
+                  <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                    🎂 Reserva de aniversário ativa (8+ pessoas)
+                  </p>
+                  <p className="text-[11px] text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                    Reúna 8 ou mais pessoas na mesa e a conta do aniversariante fica por conta da casa (até R${' '}
+                    {reservation.birthdayMaxCap ?? DEFAULT_BIRTHDAY_MAX_CAP}).
                   </p>
                 </div>
               )}
@@ -574,13 +597,21 @@ export function Act1Discovery({
                     </div>
 
                     <div className="p-3 flex-1 flex flex-col justify-between gap-2">
-                      <div className="space-y-0.5">
+                      <div className="space-y-1">
                         <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] leading-snug line-clamp-1 group-hover:text-[#EA1D2C] transition-colors">
                           {rest.name}
                         </h3>
                         <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] truncate">
                           {rest.cuisine} · {rest.neighborhood}
                         </p>
+                        {rest.birthdayFreeFor8 && (
+                          <p
+                            data-testid={`nearby-birthday-badge-${rest.id}`}
+                            className="text-[10px] font-semibold text-amber-800 dark:text-amber-300 truncate"
+                          >
+                            🎂 Aniversariante grátis (8+ pessoas)
+                          </p>
+                        )}
                       </div>
                       <span className="inline-flex items-center gap-1 text-xs font-semibold text-[#EA1D2C]">
                         <span>Reservar mesa</span>
@@ -643,6 +674,21 @@ export function Act1Discovery({
               Entre {RESTAURANTS.length} parceiros
             </span>
           </div>
+
+          {isBirthdaySearch && (
+            <div
+              role="status"
+              data-testid="birthday-search-banner"
+              className="p-3.5 rounded-2xl bg-amber-50/90 dark:bg-amber-950/35 border border-amber-200 dark:border-amber-900/60 space-y-1"
+            >
+              <p className="text-xs font-bold text-amber-900 dark:text-amber-200">
+                🎂 Comemorando aniversário? Priorizamos casas participantes!
+              </p>
+              <p className="text-[11px] text-amber-800 dark:text-amber-300/90 leading-relaxed">
+                Com 8 ou mais pessoas na mesa colaborativa, a conta do aniversariante fica por conta da casa (até R$ {DEFAULT_BIRTHDAY_MAX_CAP}).
+              </p>
+            </div>
+          )}
 
           <div className="space-y-3.5">
             {vibeResults.map((match, idx) => {
@@ -728,6 +774,14 @@ export function Act1Discovery({
                         </span>
                       )}
                     </div>
+                    {restaurant.birthdayFreeFor8 && (
+                      <div
+                        data-testid={`birthday-badge-${restaurant.id}`}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200/90 dark:border-amber-900/60 text-[11px] font-semibold text-amber-900 dark:text-amber-200"
+                      >
+                        <span>🎂 Aniversariante grátis (8+ pessoas)</span>
+                      </div>
+                    )}
                     <p className="text-sm text-[#1A1A1A] dark:text-[#E4E4E7] leading-relaxed">
                       {match.motivoMatch}
                     </p>
@@ -800,6 +854,7 @@ export function Act1Discovery({
               ? detectedMealIntent
               : detectMealIntent(searchQuery)
           }
+          isBirthdaySearch={isBirthdaySearch}
           onClose={() => setSelectedRestaurant(null)}
           onConfirm={(draft) => {
             onConfirmReservation(selectedRestaurant, draft);

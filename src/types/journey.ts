@@ -56,6 +56,8 @@ export interface Restaurant {
   tags: string[];
   imageUrl: string;
   accentTone: string;
+  birthdayFreeFor8?: boolean;
+  birthdayMaxCap?: number;
 }
 
 export interface MenuItem {
@@ -124,6 +126,8 @@ export interface Reservation {
   bookingBenefit: BookingBenefit;
   restrictions: DietaryRestriction[];
   tableGuests: TableGuest[];
+  isBirthdayReservation?: boolean;
+  birthdayMaxCap?: number;
   createdAt: string;
 }
 
@@ -244,6 +248,13 @@ export interface TablePaymentRecord {
   paidAt: string;
 }
 
+export interface BirthdayCrmOptIn {
+  guestId: string;
+  guestName: string;
+  birthDayMonth: string;
+  createdAt: string;
+}
+
 export interface TableEconomicsSummary {
   totalPaidAmount: number;
   totalMaxDiscountCap: number;
@@ -298,6 +309,7 @@ export interface PersistedJourneyState {
   orderItems: OrderItem[];
   tableReviews: TableReview[];
   tablePayments: TablePaymentRecord[];
+  birthdayOptIns: BirthdayCrmOptIn[];
   sommelierRecommendation: SommelierRecommendation | null;
   rating: number;
   feedbackTags: string[];

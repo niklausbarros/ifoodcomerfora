@@ -44,6 +44,8 @@ export interface ReservationDraftResult {
   seatingArea: SeatingArea;
   specialNote: string;
   bookingBenefit: BookingBenefit;
+  isBirthdayReservation: boolean;
+  birthdayMaxCap?: number;
 }
 
 interface ReservationModalProps {
@@ -53,6 +55,7 @@ interface ReservationModalProps {
   initialGuests?: number | null;
   extractedCompanions?: ExtractedCompanion[];
   detectedMealIntent?: MealIntent | null;
+  isBirthdaySearch?: boolean;
   onClose: () => void;
   onConfirm: (draft: ReservationDraftResult) => void;
 }
@@ -66,6 +69,7 @@ export function ReservationModal({
   initialGuests,
   extractedCompanions = [],
   detectedMealIntent,
+  isBirthdaySearch = false,
   onClose,
   onConfirm,
 }: ReservationModalProps) {
@@ -119,6 +123,9 @@ export function ReservationModal({
   // Tela B state
   const [seatingArea, setSeatingArea] = useState<SeatingArea>('Principal');
   const [specialNote, setSpecialNote] = useState<string>('');
+  const [isBirthdayReservation, setIsBirthdayReservation] = useState<boolean>(
+    Boolean(restaurant.birthdayFreeFor8 && isBirthdaySearch)
+  );
   const [imgError, setImgError] = useState(false);
 
   const activeDay =
@@ -137,6 +144,9 @@ export function ReservationModal({
   };
 
   const handleConfirmFinal = () => {
+    const activeBirthday = Boolean(
+      restaurant.birthdayFreeFor8 && isBirthdayReservation
+    );
     onConfirm({
       timeSlot: selectedTime,
       mealPeriod,
@@ -146,6 +156,10 @@ export function ReservationModal({
       seatingArea,
       specialNote: specialNote.trim(),
       bookingBenefit: benefit,
+      isBirthdayReservation: activeBirthday,
+      ...(activeBirthday
+        ? { birthdayMaxCap: restaurant.birthdayMaxCap ?? 120 }
+        : {}),
     });
   };
 
@@ -361,6 +375,52 @@ export function ReservationModal({
                   </p>
                 </div>
               </div>
+
+              {/* Optional Birthday Reservation Toggle for Participating Houses */}
+              {restaurant.birthdayFreeFor8 && (
+                <div
+                  data-testid="birthday-reservation-card"
+                  className={`rounded-2xl border p-3.5 transition-colors ${
+                    isBirthdayReservation
+                      ? 'bg-amber-50/85 dark:bg-amber-950/35 border-amber-300 dark:border-amber-800/80'
+                      : 'bg-white dark:bg-[#18181B] border-[#E8E6E1] dark:border-[#27272A]'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0 space-y-0.5">
+                      <label
+                        htmlFor="birthday-reservation-switch"
+                        className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] block cursor-pointer"
+                      >
+                        🎂 É reserva de aniversário?
+                      </label>
+                      <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed">
+                        Com 8+ pessoas na mesa, a conta do aniversariante fica por conta da casa (até R$ {restaurant.birthdayMaxCap ?? 120}).
+                      </p>
+                    </div>
+                    <button
+                      id="birthday-reservation-switch"
+                      type="button"
+                      role="switch"
+                      aria-checked={isBirthdayReservation}
+                      data-testid="birthday-reservation-toggle"
+                      onClick={() => setIsBirthdayReservation((prev) => !prev)}
+                      className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full transition-colors cursor-pointer focus-visible:outline-2 focus-visible:outline-[#EA1D2C] ${
+                        isBirthdayReservation
+                          ? 'bg-[#EA1D2C]'
+                          : 'bg-[#D4D1C9] dark:bg-[#3F3F46]'
+                      }`}
+                    >
+                      <span className="sr-only">É reserva de aniversário?</span>
+                      <span
+                        className={`inline-block h-5 w-5 rounded-full bg-white shadow-xs transition-transform ${
+                          isBirthdayReservation ? 'translate-x-6' : 'translate-x-1'
+                        }`}
+                      />
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {/* Inherited Dietary Preferences */}
               {restrictions.length > 0 && (

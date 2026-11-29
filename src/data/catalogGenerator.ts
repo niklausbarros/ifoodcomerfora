@@ -1041,6 +1041,14 @@ function roundPrice(raw: number): number {
   return Math.max(8, Math.round(raw));
 }
 
+// 3 celebratory concepts per region (rotating among Italiana, Japonesa, Parrilla, Pizzaria, Nordestina & Raiz, Bistrô & Mar)
+const BIRTHDAY_CONCEPT_SETS: number[][] = [
+  [0, 2, 5],
+  [1, 2, 9],
+  [0, 5, 6],
+  [2, 5, 9],
+];
+
 function generateRestaurants(): Restaurant[] {
   const list: Restaurant[] = [];
   let seq = 1;
@@ -1048,6 +1056,7 @@ function generateRestaurants(): Restaurant[] {
   for (let rIdx = 0; rIdx < REGIONS.length; rIdx++) {
     const region = REGIONS[rIdx];
     const regionProfile = REGION_PROFILE[region];
+    const birthdayConceptIndices = BIRTHDAY_CONCEPT_SETS[rIdx % BIRTHDAY_CONCEPT_SETS.length];
 
     for (let cIdx = 0; cIdx < CONCEPTS.length; cIdx++) {
       const concept = CONCEPTS[cIdx];
@@ -1059,6 +1068,7 @@ function generateRestaurants(): Restaurant[] {
       const jitter = 0.92 + rng() * 0.16;
       const avgTicket = roundPrice(meta.baseTicket * regionProfile.ticketFactor * jitter);
       const vibe = meta.vibePool[(rIdx + cIdx) % meta.vibePool.length];
+      const birthdayFreeFor8 = birthdayConceptIndices.includes(cIdx);
 
       const tagSet = new Set<string>([
         ...meta.baseTags,
@@ -1070,6 +1080,9 @@ function generateRestaurants(): Restaurant[] {
       if (avgTicket >= 145) {
         tagSet.add('alta gastronomia');
         tagSet.add('vinhos');
+      }
+      if (birthdayFreeFor8) {
+        tagSet.add('aniversário');
       }
 
       // Deterministic micro-offset of up to ~350m around the neighborhood center to simulate real street addresses
@@ -1097,6 +1110,7 @@ function generateRestaurants(): Restaurant[] {
         tags: Array.from(tagSet),
         imageUrl: meta.imageUrl,
         accentTone: meta.accentTone,
+        ...(birthdayFreeFor8 ? { birthdayFreeFor8: true, birthdayMaxCap: 120 } : {}),
       });
 
       seq += 1;

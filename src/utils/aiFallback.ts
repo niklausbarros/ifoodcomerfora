@@ -33,6 +33,8 @@ import {
   calculateCouponRule,
   calculateOrderMetrics,
   calculateReturnEconomics,
+  DEFAULT_BIRTHDAY_MAX_CAP,
+  detectBirthdayIntent,
   generateCouponCode,
 } from './metrics.ts';
 
@@ -182,6 +184,7 @@ function scoreRestaurantsForQuery(
     .filter((token) => token.length >= 3 && !FORBIDDEN_GENERIC_GEO_WORDS.has(token));
   const maxBudget = budgetIntent?.perPersonMax ?? null;
   const affordableIntent = isAffordableQuery(normalizedQuery);
+  const birthdayIntent = detectBirthdayIntent(query);
   const normalizedRestrictions = restrictions.map(normalizeText);
 
   const scored: ScoredCandidate[] = pool.map((restaurant) => {
@@ -280,6 +283,18 @@ function scoreRestaurantsForQuery(
       ) {
         score += 28;
         matchedReasons.push('tem carta de vinhos caprichada e clima especial');
+      }
+    }
+
+    if (birthdayIntent) {
+      if (restaurant.birthdayFreeFor8) {
+        const cap = restaurant.birthdayMaxCap ?? DEFAULT_BIRTHDAY_MAX_CAP;
+        score += 48;
+        matchedReasons.push(
+          `dá a conta do aniversariante grátis com 8+ pessoas (até R$ ${cap})`
+        );
+      } else {
+        score -= 8;
       }
     }
 

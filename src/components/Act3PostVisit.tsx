@@ -14,8 +14,9 @@ import {
   Lock,
   User,
 } from 'lucide-react';
-import { FEEDBACK_TAGS } from '../data/mockData.ts';
+import { FEEDBACK_TAGS, getRestaurantById } from '../data/mockData.ts';
 import type {
+  BirthdayCrmOptIn,
   CloudSyncStatus,
   CrmCampaign,
   OrderItem,
@@ -26,16 +27,19 @@ import type {
   TablePaymentScope,
 } from '../types/journey.ts';
 import {
+  calculateBirthdayBenefitSummary,
   calculateCouponRule,
   calculateOrderMetrics,
   calculateTableSplit,
   computeTablePaymentStatus,
+  formatBirthdayDayMonthInput,
   formatBRL,
   getDisplayGuestInitials,
   getDisplayGuestName,
   getDisplayGuestNameById,
   getGuestDisplayLabel,
   getPaymentMethodLabel,
+  isValidBirthdayDayMonth,
   resolveGuestCouponBasis,
 } from '../utils/metrics.ts';
 import { PaymentSimulationCard } from './PaymentSimulationCard.tsx';
@@ -64,6 +68,8 @@ interface Act3PostVisitProps {
   onToggleOptIn: (checked: boolean) => void;
   isGeneratingCampaign: boolean;
   campaign: CrmCampaign | null;
+  birthdayOptIns: BirthdayCrmOptIn[];
+  onSaveBirthdayOptIn: (birthDayMonth: string) => Promise<void>;
   onGenerateBenefit: () => void;
   onStartNewExperience: () => void;
 }
@@ -96,11 +102,18 @@ export function Act3PostVisit({
   onToggleOptIn,
   isGeneratingCampaign,
   campaign,
+  birthdayOptIns,
+  onSaveBirthdayOptIn,
   onGenerateBenefit,
   onStartNewExperience,
 }: Act3PostVisitProps) {
   const [showItems, setShowItems] = useState(false);
   const [copiedCode, setCopiedCode] = useState(false);
+  const [guestBirthdayInput, setGuestBirthdayInput] = useState('');
+  const [isSavingBirthdayOptIn, setIsSavingBirthdayOptIn] = useState(false);
+  const [birthdayOptInError, setBirthdayOptInError] = useState<string | null>(
+    null
+  );
 
   const tableGuests: TableGuest[] = useMemo(
     () =>
@@ -138,22 +151,67 @@ export function Act3PostVisit({
     [orderItems, tableGuests]
   );
 
+  const restaurant = useMemo(
+    () => getRestaurantById(reservation.restaurantId),
+    [reservation.restaurantId]
+  );
+
+  const birthdaySummary = useMemo(
+    () =>
+      calculateBirthdayBenefitSummary({
+        isBirthdayReservation: reservation.isBirthdayReservation,
+        restaurantBirthdayEligible: Boolean(restaurant?.birthdayFreeFor8),
+        birthdayMaxCap:
+          reservation.birthdayMaxCap ?? restaurant?.birthdayMaxCap,
+        tableGuests,
+        split,
+      }),
+    [
+      reservation.isBirthdayReservation,
+      reservation.birthdayMaxCap,
+      restaurant?.birthdayFreeFor8,
+      restaurant?.birthdayMaxCap,
+      tableGuests,
+      split,
+    ]
+  );
+
+  const effectiveTableTotal = birthdaySummary.isGoalReached
+    ? birthdaySummary.netTableTotal
+    : split.tableTotal;
+
   const paymentStatus = useMemo(
-    () => computeTablePaymentStatus(tablePayments, tableGuests, split),
-    [tablePayments, tableGuests, split]
+    () =>
+      computeTablePaymentStatus(
+        tablePayments,
+        tableGuests,
+        split,
+        birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
+      ),
+    [tablePayments, tableGuests, split, birthdaySummary.isGoalReached, birthdaySummary.netTableTotal]
   );
 
   const evaluatorRow =
     split.byGuest.find((r) => r.guestId === evaluator.id) ?? split.byGuest[0];
-  const individualShare = evaluatorRow?.totalShare ?? 0;
+  const rawIndividualShare = evaluatorRow?.totalShare ?? 0;
+  const individualShare =
+    evaluator.isHost && birthdaySummary.isGoalReached
+      ? birthdaySummary.hostNetShare
+      : rawIndividualShare;
+
+  const existingBirthdayOptIn = useMemo(
+    () => birthdayOptIns.find((o) => o.guestId === evaluator.id) ?? null,
+    [birthdayOptIns, evaluator.id]
+  );
 
   const couponBasis = useMemo(
     () =>
       resolveGuestCouponBasis({
         guestId: evaluator.id,
         rating,
-        individualShare,
-        tableTotal: split.tableTotal,
+        individualShare:
+          individualShare > 0 ? individualShare : rawIndividualShare,
+        tableTotal: effectiveTableTotal,
         payFullTableSelected: payFullTable,
         isCollaborative,
         paymentStatus,
@@ -162,7 +220,8 @@ export function Act3PostVisit({
       evaluator.id,
       rating,
       individualShare,
-      split.tableTotal,
+      rawIndividualShare,
+      effectiveTableTotal,
       payFullTable,
       isCollaborative,
       paymentStatus,
@@ -184,10 +243,10 @@ export function Act3PostVisit({
   const fullTablePayableAmount =
     paymentStatus.alreadyPaidByIndividuals > 0
       ? paymentStatus.remainingTableAmount
-      : split.tableTotal;
+      : effectiveTableTotal;
 
   const currentPayAmount = !isCollaborative
-    ? split.tableTotal
+    ? effectiveTableTotal
     : payFullTable
       ? fullTablePayableAmount
       : individualShare;
@@ -232,6 +291,106 @@ export function Act3PostVisit({
       amount: currentPayAmount,
       cardLabel,
     });
+  };
+
+  const handleSaveGuestBirthday = async () => {
+    const formatted = formatBirthdayDayMonthInput(guestBirthdayInput);
+    if (!isValidBirthdayDayMonth(formatted)) {
+      setBirthdayOptInError('Informe uma data válida no formato DD/MM (ex: 14/05).');
+      return;
+    }
+    setBirthdayOptInError(null);
+    setIsSavingBirthdayOptIn(true);
+    try {
+      await onSaveBirthdayOptIn(formatted);
+      setGuestBirthdayInput('');
+    } finally {
+      setIsSavingBirthdayOptIn(false);
+    }
+  };
+
+  const handleSubmitReviewAndOptionalBirthday = async () => {
+    const formatted = formatBirthdayDayMonthInput(guestBirthdayInput);
+    if (
+      !evaluator.isHost &&
+      !existingBirthdayOptIn &&
+      isValidBirthdayDayMonth(formatted)
+    ) {
+      await onSaveBirthdayOptIn(formatted);
+      setGuestBirthdayInput('');
+    }
+    onGenerateBenefit();
+  };
+
+  const renderGuestBirthdayCrmBox = (variant: 'rating' | 'coupon') => {
+    if (evaluator.isHost || !isCollaborative) return null;
+    if (!reservation.isBirthdayReservation && !restaurant?.birthdayFreeFor8) {
+      return null;
+    }
+
+    return (
+      <div
+        data-testid={`guest-birthday-crm-box-${variant}`}
+        className="rounded-xl border border-amber-200 dark:border-amber-900/60 bg-amber-50/75 dark:bg-amber-950/30 p-3.5 space-y-2"
+      >
+        <p className="text-xs font-bold text-amber-950 dark:text-amber-100 leading-snug">
+          🎂 Quer ganhar o mesmo no seu aniversário? Informe dia/mês
+        </p>
+
+        {existingBirthdayOptIn ? (
+          <p
+            data-testid="guest-birthday-saved-status"
+            className="text-xs font-semibold text-emerald-700 dark:text-emerald-400 flex items-center gap-1.5"
+          >
+            <CheckCircle2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+            <span>
+              Aniversário salvo ({existingBirthdayOptIn.birthDayMonth})! Vamos te avisar para comemorar com sua mesa de 8.
+            </span>
+          </p>
+        ) : (
+          <div className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <label htmlFor={`guest-bday-${variant}`} className="sr-only">
+                Dia e mês do seu aniversário (DD/MM)
+              </label>
+              <input
+                id={`guest-bday-${variant}`}
+                type="text"
+                inputMode="numeric"
+                maxLength={5}
+                value={guestBirthdayInput}
+                onChange={(e) => {
+                  setGuestBirthdayInput(
+                    formatBirthdayDayMonthInput(e.target.value)
+                  );
+                  if (birthdayOptInError) setBirthdayOptInError(null);
+                }}
+                placeholder="DD/MM (ex: 14/05)"
+                data-testid="guest-birthday-input"
+                className="flex-1 h-10 px-3 rounded-lg border border-amber-300/90 dark:border-amber-800/80 bg-white dark:bg-[#0D0D0F] text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] placeholder:text-[#9CA3AF] focus:outline-none focus:border-[#EA1D2C] tabular-nums"
+              />
+              <button
+                type="button"
+                disabled={isSavingBirthdayOptIn || guestBirthdayInput.length < 5}
+                onClick={() => void handleSaveGuestBirthday()}
+                data-testid="guest-birthday-save-btn"
+                className="h-10 px-3.5 rounded-lg bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-45 text-white text-xs font-semibold transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                {isSavingBirthdayOptIn ? 'Salvando...' : 'Salvar'}
+              </button>
+            </div>
+            {birthdayOptInError && (
+              <p className="text-[11px] font-medium text-[#EA1D2C]">
+                {birthdayOptInError}
+              </p>
+            )}
+            <p className="text-[10px] text-amber-900/80 dark:text-amber-300/80">
+              Opcional · Salvo como opt-in de CRM da mesa para campanhas de aniversário.
+            </p>
+          </div>
+        )}
+      </div>
+    );
   };
 
   return (
@@ -325,7 +484,7 @@ export function Act3PostVisit({
                 data-testid="act3-payable-amount"
                 className="font-display text-xl font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight mt-0.5"
               >
-                {formatBRL(split.tableTotal)}
+                {formatBRL(effectiveTableTotal)}
               </p>
               <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] mt-0.5 tabular-nums">
                 Total da mesa ({metrics.totalItems}{' '}
@@ -405,7 +564,7 @@ export function Act3PostVisit({
                     data-testid="act3-table-total"
                     className="font-display text-lg font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums"
                   >
-                    {formatBRL(split.tableTotal)}
+                    {formatBRL(effectiveTableTotal)}
                   </p>
                 </div>
               </div>
@@ -540,8 +699,36 @@ export function Act3PostVisit({
             <p className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums">
               Total geral da mesa:{' '}
               <span data-testid="act3-grand-total" className="text-[#EA1D2C]">
-                {formatBRL(split.tableTotal)}
+                {formatBRL(effectiveTableTotal)}
               </span>
+              {birthdaySummary.isGoalReached && birthdaySummary.discountAmount > 0 && (
+                <span className="ml-1.5 text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA] line-through">
+                  {formatBRL(split.tableTotal)}
+                </span>
+              )}
+            </p>
+          </div>
+        )}
+
+        {birthdaySummary.isGoalReached && birthdaySummary.discountAmount > 0 && (
+          <div
+            role="status"
+            data-testid="act3-birthday-discount-banner"
+            className="px-4 py-3 border-t border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/85 dark:bg-emerald-950/35 space-y-1 tabular-nums"
+          >
+            <div className="flex items-center justify-between gap-2 text-xs">
+              <span className="font-bold text-emerald-900 dark:text-emerald-100">
+                🎂 Cortesia Aniversariante ({birthdaySummary.confirmedGuests}/8 · teto R$ {birthdaySummary.maxCap})
+              </span>
+              <span
+                data-testid="act3-birthday-discount-amount"
+                className="font-display font-extrabold text-emerald-700 dark:text-emerald-400 shrink-0"
+              >
+                -{formatBRL(birthdaySummary.discountAmount)}
+              </span>
+            </div>
+            <p className="text-[11px] text-emerald-800/90 dark:text-emerald-300/90">
+              Consumo do aniversariante ({formatBRL(birthdaySummary.hostGrossShare)}) abatido automaticamente até o teto de {formatBRL(birthdaySummary.maxCap)}.
             </p>
           </div>
         )}
@@ -696,14 +883,54 @@ export function Act3PostVisit({
             </div>
           )}
 
-          {/* 1-Click Simulated Payment Card (Credit Card & Pix) */}
-          <PaymentSimulationCard
-            reservationCode={reservation.code}
-            holderName={evaluatorLabel}
-            amount={currentPayAmount}
-            isProcessing={isProcessingPayment}
-            onPay={handlePaySubmit}
-          />
+          {/* 1-Click Simulated Payment Card (or 1-Click Zero-Cost Birthday Courtesy Settlement for Host) */}
+          {currentPayAmount === 0 &&
+          evaluator.isHost &&
+          birthdaySummary.isGoalReached &&
+          !payFullTable ? (
+            <div
+              data-testid="birthday-courtesy-zero-card"
+              className="rounded-2xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/85 dark:bg-emerald-950/35 p-4 space-y-3"
+            >
+              <div className="space-y-1">
+                <p className="font-display text-sm font-bold text-emerald-900 dark:text-emerald-100">
+                  🎉 Sua parte está 100% coberta pela cortesia de aniversário!
+                </p>
+                <p className="text-xs text-emerald-800 dark:text-emerald-300 leading-relaxed tabular-nums">
+                  Seu consumo ({formatBRL(birthdaySummary.hostGrossShare)}) ficou dentro do teto de {formatBRL(birthdaySummary.maxCap)} da meta de 8 pessoas.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={isProcessingPayment}
+                data-testid="confirm-birthday-courtesy-btn"
+                onClick={() =>
+                  void onConfirmSimulatedPayment({
+                    scope: 'individual',
+                    method: 'pix',
+                    amount: 0,
+                    cardLabel: 'Cortesia Aniversário 8/8',
+                  })
+                }
+                className="w-full h-12 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
+              >
+                <CheckCircle2 className="w-4 h-4" aria-hidden="true" />
+                <span>
+                  {isProcessingPayment
+                    ? 'Confirmando cortesia...'
+                    : 'Confirmar cortesia de aniversário (R$ 0,00)'}
+                </span>
+              </button>
+            </div>
+          ) : (
+            <PaymentSimulationCard
+              reservationCode={reservation.code}
+              holderName={evaluatorLabel}
+              amount={currentPayAmount}
+              isProcessing={isProcessingPayment}
+              onPay={handlePaySubmit}
+            />
+          )}
         </div>
       )}
 
@@ -838,11 +1065,14 @@ export function Act3PostVisit({
               </div>
             </div>
 
+            {/* Guest Birthday CRM Cascade Opt-In (optional DD/MM for non-host guests) */}
+            {renderGuestBirthdayCrmBox('rating')}
+
             {/* Single Primary CTA */}
             <button
               type="button"
               disabled={isGeneratingCampaign || !optInAccepted}
-              onClick={onGenerateBenefit}
+              onClick={() => void handleSubmitReviewAndOptionalBirthday()}
               data-testid="act3-submit-review-btn"
               className="w-full h-12 rounded-xl bg-[#EA1D2C] hover:bg-[#C81522] disabled:opacity-50 disabled:cursor-not-allowed text-white font-display font-semibold text-sm flex items-center justify-center gap-2 transition-colors cursor-pointer"
             >
@@ -968,6 +1198,8 @@ export function Act3PostVisit({
               </div>
             </div>
           </div>
+
+          {renderGuestBirthdayCrmBox('coupon')}
 
           <p className="text-xs text-center text-emerald-700 dark:text-emerald-400 font-medium">
             Guardamos esse cupomzinho na sua carteira pra quando quiser voltar.

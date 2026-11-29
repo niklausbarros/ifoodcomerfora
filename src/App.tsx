@@ -23,6 +23,7 @@ import {
 import { getSpGeoLocationByKey } from './data/spGeo.ts';
 import type {
   ActiveUserLocation,
+  BirthdayCrmOptIn,
   CircadianMode,
   CloudSyncStatus,
   DietaryRestriction,
@@ -42,6 +43,7 @@ import type {
 import {
   addTableGuest,
   buildInitialTableGuests,
+  calculateBirthdayBenefitSummary,
   calculateOrderMetrics,
   calculateTableSplit,
   canEditOrderItem,
@@ -49,6 +51,7 @@ import {
   generateReservationCode,
   getCircadianModeFromHour,
   getGuestDisplayLabel,
+  isValidBirthdayDayMonth,
   removeLastIdleGuest,
   resolveGuestCouponBasis,
 } from './utils/metrics.ts';
@@ -92,6 +95,7 @@ import {
   syncCreateOrUpdateTable,
   syncRemoveGuest,
   syncRemoveItem,
+  syncUpsertBirthdayOptIn,
   syncUpsertGuest,
   syncUpsertItem,
   syncUpsertTableReview,
@@ -318,6 +322,7 @@ export default function App() {
             orderItems: cloudRes.table!.tableItems,
             tableReviews: cloudRes.table!.tableReviews,
             tablePayments: cloudRes.table!.tablePayments,
+            birthdayOptIns: cloudRes.table!.birthdayOptIns,
             activeAct: 2,
             activeGuestId:
               validExistingGuestLock?.guestId ??
@@ -387,6 +392,7 @@ export default function App() {
         orderItems: mergedItems,
         tableReviews: [],
         tablePayments: mergedPayments,
+        birthdayOptIns: [],
         activeAct: 2,
         activeGuestId:
           validExistingGuestLock?.guestId ??
@@ -558,7 +564,8 @@ export default function App() {
                   current.reservation!,
                   current.orderItems,
                   current.tableReviews,
-                  current.tablePayments
+                  current.tablePayments,
+                  current.birthdayOptIns
                 )
               )
             );
@@ -570,13 +577,15 @@ export default function App() {
           current.reservation.tableGuests,
           current.orderItems,
           current.tableReviews,
-          current.tablePayments
+          current.tablePayments,
+          current.birthdayOptIns
         );
         const remoteSig = computeTableSyncSignature(
           res.table.guests,
           res.table.tableItems,
           res.table.tableReviews,
-          res.table.tablePayments
+          res.table.tablePayments,
+          res.table.birthdayOptIns
         );
 
         if (localSig !== remoteSig) {
@@ -604,10 +613,17 @@ export default function App() {
                 restrictions: hostGuest
                   ? [...hostGuest.restrictions]
                   : prev.reservation.restrictions,
+                ...(res.table!.reservation.isBirthdayReservation
+                  ? {
+                      isBirthdayReservation: true,
+                      birthdayMaxCap: res.table!.reservation.birthdayMaxCap,
+                    }
+                  : {}),
               },
               orderItems: res.table!.tableItems,
               tableReviews: res.table!.tableReviews,
               tablePayments: res.table!.tablePayments,
+              birthdayOptIns: res.table!.birthdayOptIns,
               activeGuestId: lockedStillExists ? lockedId : prev.activeGuestId,
             };
           });
@@ -886,6 +902,13 @@ export default function App() {
         bookingBenefit: draft.bookingBenefit,
         restrictions: [...journey.restrictions],
         tableGuests: generatedGuests,
+        ...(draft.isBirthdayReservation
+          ? {
+              isBirthdayReservation: true,
+              birthdayMaxCap:
+                draft.birthdayMaxCap ?? restaurant.birthdayMaxCap ?? 120,
+            }
+          : {}),
         createdAt: new Date().toISOString(),
       };
       const hostGuest = generatedGuests.find((g) => g.isHost) ?? generatedGuests[0];
@@ -909,13 +932,14 @@ export default function App() {
         orderItems: [],
         tableReviews: [],
         tablePayments: [],
+        birthdayOptIns: [],
         sommelierRecommendation: null,
         lastCampaign: null,
       }));
       void runCloudWrite(() =>
         syncCreateOrUpdateTable(
           newReservation.code,
-          buildCloudTablePayload(newReservation, [], [], [])
+          buildCloudTablePayload(newReservation, [], [], [], [])
         )
       );
     },
@@ -1563,6 +1587,59 @@ export default function App() {
     [runCloudWrite]
   );
 
+  // Flush the active participant's current order items to Firebase before showing "Pedido realizado!"
+  const handleConfirmAndSendOrder = useCallback(async () => {
+    const current = journeyRef.current;
+    if (!current.reservation) return;
+    const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+    const ownItems = current.orderItems.filter(
+      (item) => item.orderedByGuestId === lockedId
+    );
+    const code = current.reservation.code;
+    if (ownItems.length === 0) return;
+    await runCloudWrite(async () => {
+      const results = await Promise.all(
+        ownItems.map((item) => syncUpsertItem(code, item))
+      );
+      return results.every(Boolean);
+    });
+  }, [runCloudWrite]);
+
+  // Save guest birthday DD/MM opt-in for CRM cascade and sync immediately to Firebase RTDB
+  const handleSaveBirthdayOptIn = useCallback(
+    async (birthDayMonth: string) => {
+      const cleanDate = birthDayMonth.trim();
+      const current = journeyRef.current;
+      if (!current.reservation || !isValidBirthdayDayMonth(cleanDate)) return;
+
+      const guests = current.reservation.tableGuests ?? [];
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const guestIdxRaw = guests.findIndex((g) => g.id === lockedId);
+      const guestIdx = guestIdxRaw >= 0 ? guestIdxRaw : 0;
+      const targetGuest = guests[guestIdx];
+      if (!targetGuest || targetGuest.isHost) return;
+
+      const optIn: BirthdayCrmOptIn = {
+        guestId: targetGuest.id,
+        guestName: getGuestDisplayLabel(targetGuest, guestIdx),
+        birthDayMonth: cleanDate,
+        createdAt: new Date().toISOString(),
+      };
+
+      setJourney((prev) => ({
+        ...prev,
+        birthdayOptIns: [
+          ...prev.birthdayOptIns.filter((o) => o.guestId !== optIn.guestId),
+          optIn,
+        ],
+      }));
+
+      const code = current.reservation.code;
+      await runCloudWrite(() => syncUpsertBirthdayOptIn(code, optIn));
+    },
+    [runCloudWrite]
+  );
+
   const handleConfirmSimulatedPayment = useCallback(
     async (payload: {
       scope: TablePaymentScope;
@@ -1678,20 +1755,41 @@ export default function App() {
       const evaluator = finalGuests[evaluatorIdx] ?? finalGuests[0];
       const evaluatorName = getGuestDisplayLabel(evaluator, evaluatorIdx);
       const split = calculateTableSplit(finalOrderItems, finalGuests);
+      const restRef = getRestaurantById(current.reservation.restaurantId);
+      const birthdaySummary = calculateBirthdayBenefitSummary({
+        isBirthdayReservation: current.reservation.isBirthdayReservation,
+        restaurantBirthdayEligible: Boolean(restRef?.birthdayFreeFor8),
+        birthdayMaxCap:
+          current.reservation.birthdayMaxCap ?? restRef?.birthdayMaxCap,
+        tableGuests: finalGuests,
+        split,
+      });
+      const effectiveTableTotal = birthdaySummary.isGoalReached
+        ? birthdaySummary.netTableTotal
+        : split.tableTotal;
       const evaluatorRow =
         split.byGuest.find((r) => r.guestId === evaluator.id) ??
         split.byGuest[0];
+      const rawIndividualShare = evaluatorRow?.totalShare ?? 0;
+      const effectiveIndividualShare =
+        evaluator.isHost && birthdaySummary.isGoalReached
+          ? birthdaySummary.hostNetShare
+          : rawIndividualShare;
       const paymentStatus = computeTablePaymentStatus(
         finalPayments,
         finalGuests,
-        split
+        split,
+        birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
       );
 
       const couponBasis = resolveGuestCouponBasis({
         guestId: evaluator.id,
         rating: current.rating,
-        individualShare: evaluatorRow?.totalShare ?? 0,
-        tableTotal: split.tableTotal,
+        individualShare:
+          effectiveIndividualShare > 0
+            ? effectiveIndividualShare
+            : rawIndividualShare,
+        tableTotal: effectiveTableTotal,
         payFullTableSelected: current.payFullTable,
         isCollaborative,
         paymentStatus,
@@ -1930,6 +2028,7 @@ export default function App() {
           tableItems: journey.orderItems,
           tableReviews: journey.tableReviews,
           tablePayments: journey.tablePayments,
+          birthdayOptIns: journey.birthdayOptIns,
           updatedAt: Date.now(),
         });
       }
@@ -1943,6 +2042,7 @@ export default function App() {
     journey.orderItems,
     journey.tableReviews,
     journey.tablePayments,
+    journey.birthdayOptIns,
     journey.visitHistory,
   ]);
 
@@ -2111,6 +2211,7 @@ export default function App() {
                       orderItems: [],
                       tableReviews: [],
                       tablePayments: [],
+                      birthdayOptIns: [],
                       sommelierRecommendation: null,
                       lastCampaign: null,
                     }));
@@ -2152,6 +2253,7 @@ export default function App() {
                   onDismissJoinedGuestNotice={() => setJoinedGuestNotice(null)}
                   cloudSyncStatus={cloudSyncStatus}
                   tablePayments={journey.tablePayments}
+                  onConfirmAndSendOrder={handleConfirmAndSendOrder}
                   onProceedToCheckout={() => {
                     setSommelierSheetOpen(false);
                     const lockedId = sessionLockRef.current?.guestId;
@@ -2197,6 +2299,8 @@ export default function App() {
                   }
                   isGeneratingCampaign={isGeneratingCampaign}
                   campaign={journey.lastCampaign}
+                  birthdayOptIns={journey.birthdayOptIns}
+                  onSaveBirthdayOptIn={handleSaveBirthdayOptIn}
                   onGenerateBenefit={handleGenerateBenefit}
                   onStartNewExperience={handleResetJourney}
                 />
@@ -2219,6 +2323,7 @@ export default function App() {
                 orderItems={journey.orderItems}
                 tableReviews={journey.tableReviews}
                 tablePayments={journey.tablePayments}
+                birthdayOptIns={journey.birthdayOptIns}
                 lastCampaign={journey.lastCampaign}
                 savedBenefits={journey.savedBenefits}
                 visitHistory={journey.visitHistory}
@@ -2260,6 +2365,7 @@ export default function App() {
               orderItems={journey.orderItems}
               tableReviews={journey.tableReviews}
               tablePayments={journey.tablePayments}
+              birthdayOptIns={journey.birthdayOptIns}
               lastCampaign={journey.lastCampaign}
               savedBenefits={journey.savedBenefits}
               visitHistory={journey.visitHistory}

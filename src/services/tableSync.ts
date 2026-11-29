@@ -1,5 +1,6 @@
 import { getMenuByRestaurantId, getRestaurantById } from '../data/mockData.ts';
 import type {
+  BirthdayCrmOptIn,
   BookingBenefit,
   DietaryRestriction,
   MealPeriod,
@@ -77,10 +78,13 @@ export interface CloudTablePayload {
   seatingArea: SeatingArea;
   specialNote: string;
   bookingBenefit: BookingBenefit;
+  isBirthdayReservation?: boolean;
+  birthdayMaxCap?: number;
   guestsMap: Record<string, CloudGuestRecord>;
   itemsMap: Record<string, CloudOrderItemRecord>;
   reviewsMap?: Record<string, TableReview>;
   paymentsMap?: Record<string, TablePaymentRecord>;
+  birthdayOptInsMap?: Record<string, BirthdayCrmOptIn>;
   updatedAt: number;
 }
 
@@ -91,6 +95,7 @@ export interface ParsedLiveTable {
   tableItems: OrderItem[];
   tableReviews: TableReview[];
   tablePayments: TablePaymentRecord[];
+  birthdayOptIns: BirthdayCrmOptIn[];
   updatedAt: number;
 }
 
@@ -160,7 +165,8 @@ export function buildCloudTablePayload(
   reservation: Reservation,
   orderItems: OrderItem[],
   tableReviews: TableReview[] = [],
-  tablePayments: TablePaymentRecord[] = []
+  tablePayments: TablePaymentRecord[] = [],
+  birthdayOptIns: BirthdayCrmOptIn[] = []
 ): CloudTablePayload {
   const guestsMap: Record<string, CloudGuestRecord> = {};
   const guests = reservation.tableGuests ?? [];
@@ -187,6 +193,12 @@ export function buildCloudTablePayload(
     paymentsMap[key] = { ...payment };
   }
 
+  const birthdayOptInsMap: Record<string, BirthdayCrmOptIn> = {};
+  for (const optIn of birthdayOptIns) {
+    const key = sanitizeRtdbKey(optIn.guestId);
+    birthdayOptInsMap[key] = { ...optIn };
+  }
+
   return {
     rid: reservation.restaurantId,
     code: reservation.code,
@@ -197,10 +209,17 @@ export function buildCloudTablePayload(
     seatingArea: reservation.seatingArea,
     specialNote: reservation.specialNote ?? '',
     bookingBenefit: reservation.bookingBenefit,
+    ...(reservation.isBirthdayReservation
+      ? {
+          isBirthdayReservation: true,
+          birthdayMaxCap: reservation.birthdayMaxCap ?? 120,
+        }
+      : {}),
     guestsMap,
     itemsMap,
     ...(Object.keys(reviewsMap).length > 0 ? { reviewsMap } : {}),
     ...(Object.keys(paymentsMap).length > 0 ? { paymentsMap } : {}),
+    ...(Object.keys(birthdayOptInsMap).length > 0 ? { birthdayOptInsMap } : {}),
     updatedAt: Date.now(),
   };
 }
@@ -362,6 +381,13 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
 
   const hostRestrictions = guests.find((g) => g.isHost)?.restrictions ?? guests[0].restrictions;
 
+  const isBirthdayReservation =
+    Boolean(obj.isBirthdayReservation) && Boolean(restaurant.birthdayFreeFor8);
+  const birthdayMaxCap =
+    typeof obj.birthdayMaxCap === 'number' && obj.birthdayMaxCap > 0
+      ? obj.birthdayMaxCap
+      : restaurant.birthdayMaxCap ?? 120;
+
   const reservation: Reservation = {
     code,
     restaurantId: restaurant.id,
@@ -384,6 +410,9 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     bookingBenefit,
     restrictions: [...hostRestrictions],
     tableGuests: guests,
+    ...(isBirthdayReservation
+      ? { isBirthdayReservation: true, birthdayMaxCap }
+      : {}),
     createdAt: new Date().toISOString(),
   };
 
@@ -508,6 +537,46 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     return a.paidAt.localeCompare(b.paidAt) || a.id.localeCompare(b.id);
   });
 
+  const birthdayOptInsRaw =
+    obj.birthdayOptInsMap && typeof obj.birthdayOptInsMap === 'object'
+      ? Object.values(obj.birthdayOptInsMap as Record<string, unknown>)
+      : [];
+
+  const birthdayOptIns: BirthdayCrmOptIn[] = [];
+  for (const entry of birthdayOptInsRaw) {
+    if (!entry || typeof entry !== 'object') continue;
+    const opt = entry as Record<string, unknown>;
+    const guestId = typeof opt.guestId === 'string' ? opt.guestId.trim() : '';
+    const birthDayMonth =
+      typeof opt.birthDayMonth === 'string' ? opt.birthDayMonth.trim() : '';
+    if (!guestId || !birthDayMonth) continue;
+    const ownerIdx = guests.findIndex((g) => g.id === guestId);
+    const owner = ownerIdx >= 0 ? guests[ownerIdx] : undefined;
+    const guestName =
+      (typeof opt.guestName === 'string' && opt.guestName.trim()) ||
+      (owner ? getGuestDisplayLabel(owner, ownerIdx) : 'Convidado');
+    const createdAt =
+      typeof opt.createdAt === 'string' && opt.createdAt.trim()
+        ? opt.createdAt.trim()
+        : new Date(0).toISOString();
+
+    birthdayOptIns.push({
+      guestId,
+      guestName,
+      birthDayMonth,
+      createdAt,
+    });
+  }
+
+  birthdayOptIns.sort((a, b) => {
+    const tA = Date.parse(a.createdAt);
+    const tB = Date.parse(b.createdAt);
+    if (Number.isFinite(tA) && Number.isFinite(tB) && tA !== tB) {
+      return tA - tB;
+    }
+    return a.guestId.localeCompare(b.guestId);
+  });
+
   return {
     reservation,
     restaurant,
@@ -515,6 +584,7 @@ export function parseCloudTablePayload(raw: unknown): ParsedLiveTable | null {
     tableItems,
     tableReviews,
     tablePayments,
+    birthdayOptIns,
     updatedAt:
       typeof obj.updatedAt === 'number' && Number.isFinite(obj.updatedAt)
         ? obj.updatedAt
@@ -530,7 +600,8 @@ export function computeTableSyncSignature(
   guests: TableGuest[],
   orderItems: OrderItem[],
   tableReviews: TableReview[] = [],
-  tablePayments: TablePaymentRecord[] = []
+  tablePayments: TablePaymentRecord[] = [],
+  birthdayOptIns: BirthdayCrmOptIn[] = []
 ): string {
   const gSig = guests
     .map(
@@ -559,7 +630,11 @@ export function computeTableSyncSignature(
     )
     .sort()
     .join('|');
-  return `${gSig}##${iSig}##${rSig}##${pSig}`;
+  const bSig = [...birthdayOptIns]
+    .map((b) => `${b.guestId}:${b.guestName}:${b.birthDayMonth}:${b.createdAt}`)
+    .sort()
+    .join('|');
+  return `${gSig}##${iSig}##${rSig}##${pSig}##${bSig}`;
 }
 
 async function fetchWithTimeout(
@@ -773,6 +848,35 @@ export async function syncAddTablePayment(
     };
     const res = await fetchWithTimeout(
       `${FIREBASE_DB_URL}/mesas/${encodeURIComponent(safeCode)}/paymentsMap/${encodeURIComponent(safePaymentId)}.json`,
+      {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+        keepalive: true,
+      }
+    );
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
+export async function syncUpsertBirthdayOptIn(
+  code: string,
+  optIn: BirthdayCrmOptIn
+): Promise<boolean> {
+  const safeCode = sanitizeRtdbKey(code);
+  const safeGuestId = sanitizeRtdbKey(optIn.guestId);
+  if (!safeCode || !safeGuestId || typeof fetch !== 'function') return false;
+  try {
+    const payload: BirthdayCrmOptIn = {
+      guestId: optIn.guestId,
+      guestName: optIn.guestName.trim() || 'Convidado',
+      birthDayMonth: optIn.birthDayMonth.trim(),
+      createdAt: optIn.createdAt || new Date().toISOString(),
+    };
+    const res = await fetchWithTimeout(
+      `${FIREBASE_DB_URL}/mesas/${encodeURIComponent(safeCode)}/birthdayOptInsMap/${encodeURIComponent(safeGuestId)}.json`,
       {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },

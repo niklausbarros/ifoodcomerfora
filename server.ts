@@ -27,6 +27,7 @@ import {
 import {
   calculateCouponRule,
   calculateOrderMetrics,
+  detectBirthdayIntent,
 } from './src/utils/metrics.ts';
 import { MEAL_PERIOD_LABELS } from './src/utils/mealIntent.ts';
 
@@ -177,6 +178,7 @@ async function startServer() {
     }
 
     try {
+      const birthdayIntent = detectBirthdayIntent(query);
       const catalogSummary = candidates15.map((r) => ({
         id: r.id,
         nome: r.name,
@@ -187,6 +189,12 @@ async function startServer() {
         cozinha: r.cuisine,
         clima: r.vibe,
         mediaPrecoPorPessoa: r.avgTicket,
+        ...(r.birthdayFreeFor8
+          ? {
+              aniversarianteGratis8Pessoas: true,
+              tetoAniversario: r.birthdayMaxCap ?? 120,
+            }
+          : {}),
         tags: r.tags,
       }));
 
@@ -209,11 +217,16 @@ async function startServer() {
           : `Orçamento detectado: até R$ ${budgetIntent.perPersonMax} POR PESSOA. Compare SEMPRE com mediaPrecoPorPessoa.`
         : 'Orçamento detectado: Não especificado (o campo mediaPrecoPorPessoa representa o gasto médio individual por pessoa).';
 
+      const birthdayContextLine = birthdayIntent
+        ? 'INTENÇÃO DE ANIVERSÁRIO/COMEMORAÇÃO DETECTADA: Priorize no Top 3 os restaurantes com "aniversarianteGratis8Pessoas": true e destaque no motivoMatch que a casa oferece a conta do aniversariante por conta da casa (até R$ 120) com 8+ pessoas na mesa!'
+        : '';
+
       const prompt = `Você ajuda clientes do iFood Comer Fora a escolher onde comer (retorne APENAS JSON estruturado).
 Pedido do cliente: "${query}"
 ${geoContextLine}
 ${mealContextLine}
 ${budgetContextLine}
+${birthdayContextLine}
 Restrições alimentares: ${restrictions.length ? restrictions.join(', ') : 'Nenhuma'}
 
 Lista pré-selecionada dos ${candidates15.length} melhores candidatos (USE EXCLUSIVAMENTE IDs desta lista):
@@ -222,7 +235,7 @@ ${JSON.stringify(catalogSummary)}
 Regras estritas para "results":
 1. Escolha EXATAMENTE 3 restaurantes distintos ranqueados do mais aderente ao menos aderente (de preferência de conceitos culinários diferentes quando fizer sentido, para dar boas opções).
 2. Nunca invente IDs ou restaurantes fora da lista de candidatos.
-3. Considere proximidade (distanceKm), bairro, turno da refeição, clima, orçamento por pessoa (mediaPrecoPorPessoa) e restrições alimentares.
+3. Considere proximidade (distanceKm), bairro, turno da refeição, clima, orçamento por pessoa (mediaPrecoPorPessoa), benefício de aniversário (aniversarianteGratis8Pessoas) e restrições alimentares.
 4. "motivoMatch": 1 frase curta, simpática e natural em português do dia a dia (sem jargões técnicos), 100% coerente com o turno desejado. Quando houver distanceKm, mencione a proximidade naturalmente (ex: "Fica em Pinheiros, a só 650 m de você..." ou "Fica no Itaim Bibi, a só 1,4 km da Vila Olímpia...").
 5. "destaqueVibe": rótulo curto (2 a 4 palavras, sem emojis).
 

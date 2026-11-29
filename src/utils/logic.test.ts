@@ -35,8 +35,10 @@ import {
 } from './dietary.ts';
 import {
   addTableGuest,
+  BIRTHDAY_GOAL_GUESTS,
   buildInitialTableGuests,
   buildTableInviteUrl,
+  calculateBirthdayBenefitSummary,
   calculateCouponRule,
   calculateOrderMetrics,
   calculateReturnEconomics,
@@ -45,6 +47,9 @@ import {
   canEditOrderItem,
   canModifyGuestInInviteModal,
   computeTablePaymentStatus,
+  DEFAULT_BIRTHDAY_MAX_CAP,
+  detectBirthdayIntent,
+  formatBirthdayDayMonthInput,
   formatBRL,
   generateReservationCode,
   getCircadianModeFromHour,
@@ -55,6 +60,7 @@ import {
   getGuestInitials,
   getPaymentMethodLabel,
   getSelectableWelcomeGuests,
+  isValidBirthdayDayMonth,
   MAX_GUESTS_PER_TABLE,
   removeLastIdleGuest,
   resolveGuestCouponBasis,
@@ -2102,6 +2108,213 @@ test('24. Session-locked collaborative profiles: perspective-aware names, host e
     canEditName: true,
     canEditRestrictions: true,
   });
+});
+
+test('25. Birthday 8/8 mechanics ("Mesa de 8 = Aniversariante Grátis"), R$ 120 margin cap, DD/MM CRM opt-in, and Firebase/deep-link round-trip', () => {
+  // 1. Catalog guarantees 2–3 birthdayFreeFor8 restaurants (cap R$ 120) in every single region
+  for (const region of REGIONS) {
+    const regional = RESTAURANTS.filter((r) => r.neighborhood === region);
+    const birthdayHouses = regional.filter((r) => r.birthdayFreeFor8);
+    assert.ok(
+      birthdayHouses.length >= 2 && birthdayHouses.length <= 3,
+      `Expected 2-3 birthday houses in ${region}, got ${birthdayHouses.length}`
+    );
+    for (const h of birthdayHouses) {
+      assert.equal(h.birthdayMaxCap, DEFAULT_BIRTHDAY_MAX_CAP);
+    }
+  }
+
+  // 2. Birthday intent detection & ranking boost in fallbackVibeSearch
+  assert.equal(detectBirthdayIntent('aniversário na paulista'), true);
+  assert.equal(detectBirthdayIntent('niver da maria no itaim'), true);
+  assert.equal(detectBirthdayIntent('comemorar meu aniversario com 8 amigos'), true);
+  assert.equal(detectBirthdayIntent('almoço barato na faria lima'), false);
+  assert.deepEqual(
+    extractCompanionsFromQuery('aniversário na paulista para 6 pessoas'),
+    []
+  );
+
+  const pre = preFilterRestaurantsWithGeo(
+    'aniversário na paulista',
+    [],
+    RESTAURANTS,
+    15
+  );
+  const top3 = fallbackVibeSearch(
+    'aniversário na paulista',
+    [],
+    pre.candidates,
+    pre.detectedLocation
+  );
+  assert.equal(top3.length, 3);
+  const top3Restaurants = top3.map((r) => getRestaurantById(r.restaurantId)!);
+  assert.ok(
+    top3Restaurants.filter((r) => r.birthdayFreeFor8).length >= 2,
+    'Birthday search must prioritize birthdayFreeFor8 restaurants in top 3'
+  );
+
+  // 3. Benefit calculation: < 8 guests -> goal not reached, 0 discount
+  const sixGuests = buildInitialTableGuests(6, []);
+  const split6 = {
+    tableTotal: 600,
+    sharedTotal: 0,
+    sharedPerGuest: 0,
+    byGuest: sixGuests.map((g, i) => ({
+      guestId: g.id,
+      name: g.name || `Convidado ${i + 1}`,
+      isHost: g.isHost,
+      individualTotal: 100,
+      sharedPortion: 0,
+      totalShare: 100,
+      itemsCount: 1,
+    })),
+  };
+  const b6 = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: true,
+    restaurantBirthdayEligible: true,
+    birthdayMaxCap: 120,
+    tableGuests: sixGuests,
+    split: split6,
+  });
+  assert.equal(b6.targetGuests, BIRTHDAY_GOAL_GUESTS);
+  assert.equal(b6.isGoalReached, false);
+  assert.equal(b6.remainingGuests, 2);
+  assert.equal(b6.discountAmount, 0);
+  assert.equal(b6.netTableTotal, 600);
+
+  // 4. Benefit calculation: 8 guests, host share R$ 95 (< R$ 120 cap) -> 100% covered!
+  const eightGuests = buildInitialTableGuests(8, []);
+  const split8UnderCap = {
+    tableTotal: 795,
+    sharedTotal: 0,
+    sharedPerGuest: 0,
+    byGuest: eightGuests.map((g, i) => ({
+      guestId: g.id,
+      name: g.name || `Convidado ${i + 1}`,
+      isHost: g.isHost,
+      individualTotal: i === 0 ? 95 : 100,
+      sharedPortion: 0,
+      totalShare: i === 0 ? 95 : 100,
+      itemsCount: 1,
+    })),
+  };
+  const b8Under = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: true,
+    restaurantBirthdayEligible: true,
+    birthdayMaxCap: 120,
+    tableGuests: eightGuests,
+    split: split8UnderCap,
+  });
+  assert.equal(b8Under.isGoalReached, true);
+  assert.equal(b8Under.remainingGuests, 0);
+  assert.equal(b8Under.discountAmount, 95);
+  assert.equal(b8Under.hostNetShare, 0);
+  assert.equal(b8Under.netTableTotal, 700);
+  assert.equal(b8Under.payingGuestsCount, 7);
+  assert.equal(b8Under.payingGuestsGrossRevenue, 700);
+
+  // 5. Benefit calculation: 8 guests, host share R$ 180 (> R$ 120 cap) -> capped strictly at R$ 120!
+  const split8OverCap = {
+    tableTotal: 880,
+    sharedTotal: 0,
+    sharedPerGuest: 0,
+    byGuest: eightGuests.map((g, i) => ({
+      guestId: g.id,
+      name: g.name || `Convidado ${i + 1}`,
+      isHost: g.isHost,
+      individualTotal: i === 0 ? 180 : 100,
+      sharedPortion: 0,
+      totalShare: i === 0 ? 180 : 100,
+      itemsCount: 1,
+    })),
+  };
+  const b8Over = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: true,
+    restaurantBirthdayEligible: true,
+    birthdayMaxCap: 120,
+    tableGuests: eightGuests,
+    split: split8OverCap,
+  });
+  assert.equal(b8Over.isGoalReached, true);
+  assert.equal(b8Over.discountAmount, 120);
+  assert.equal(b8Over.hostNetShare, 60);
+  assert.equal(b8Over.netTableTotal, 760);
+  assert.equal(b8Over.payingGuestsCount, 7);
+
+  // computeTablePaymentStatus respects effectiveTableTotalOverride (netTableTotal)
+  const payStatusNet = computeTablePaymentStatus(
+    [],
+    eightGuests,
+    split8OverCap,
+    b8Over.netTableTotal
+  );
+  assert.equal(payStatusNet.remainingTableAmount, 760);
+
+  // 6. DD/MM input formatter & calendar validation
+  assert.equal(formatBirthdayDayMonthInput('1405'), '14/05');
+  assert.equal(formatBirthdayDayMonthInput('09/12extra'), '09/12');
+  assert.equal(isValidBirthdayDayMonth('14/05'), true);
+  assert.equal(isValidBirthdayDayMonth('29/02'), true);
+  assert.equal(isValidBirthdayDayMonth('31/02'), false);
+  assert.equal(isValidBirthdayDayMonth('15/13'), false);
+  assert.equal(isValidBirthdayDayMonth('00/05'), false);
+
+  // 7. Firebase RTDB & ?mesa= deep-link round-trip for birthday reservation + birthdayOptInsMap
+  const bdayHouse = RESTAURANTS.find((r) => r.birthdayFreeFor8)!;
+  const bdayRes = {
+    code: 'IFD-8888',
+    restaurantId: bdayHouse.id,
+    restaurantName: bdayHouse.name,
+    neighborhood: bdayHouse.neighborhood,
+    cuisine: bdayHouse.cuisine,
+    dateIso: '2026-11-28',
+    dateLabel: '28/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 8,
+    seatingArea: 'Varanda' as const,
+    specialNote: 'Bolo às 21h',
+    bookingBenefit: getBookingBenefitForRestaurant(bdayHouse, 'jantar'),
+    isBirthdayReservation: true,
+    birthdayMaxCap: 120,
+    restrictions: [],
+    tableGuests: eightGuests,
+    createdAt: '2026-11-28T19:00:00.000Z',
+  };
+  const optIns = [
+    {
+      guestId: 'guest-2',
+      guestName: 'Mariana',
+      birthDayMonth: '14/05',
+      createdAt: '2026-11-28T21:10:00.000Z',
+    },
+  ];
+
+  // Deep-link round-trip
+  const link = buildTableInviteLink(bdayRes, [], 'http://localhost:3000/');
+  const rawMesa = new URL(link).searchParams.get('mesa')!;
+  const decoded = decodeTableInvite(rawMesa)!;
+  assert.equal(decoded.isBirthdayReservation, true);
+  assert.equal(decoded.birthdayMaxCap, 120);
+  const hydrated = hydrateInvitePayload(decoded)!;
+  assert.equal(hydrated.reservation.isBirthdayReservation, true);
+  assert.equal(hydrated.reservation.birthdayMaxCap, 120);
+
+  // Firebase RTDB round-trip + signature change on opt-in
+  const payload = buildCloudTablePayload(bdayRes, [], [], [], optIns);
+  assert.equal(payload.isBirthdayReservation, true);
+  assert.equal(payload.birthdayMaxCap, 120);
+  assert.equal(payload.birthdayOptInsMap?.['guest-2']?.birthDayMonth, '14/05');
+  const parsed = parseCloudTablePayload(payload)!;
+  assert.equal(parsed.reservation.isBirthdayReservation, true);
+  assert.equal(parsed.reservation.birthdayMaxCap, 120);
+  assert.equal(parsed.birthdayOptIns.length, 1);
+  assert.equal(parsed.birthdayOptIns[0].guestName, 'Mariana');
+  assert.equal(parsed.birthdayOptIns[0].birthDayMonth, '14/05');
+
+  const sigNoOptIn = computeTableSyncSignature(eightGuests, [], [], [], []);
+  const sigWithOptIn = computeTableSyncSignature(eightGuests, [], [], [], optIns);
+  assert.notEqual(sigNoOptIn, sigWithOptIn);
 });
 
 

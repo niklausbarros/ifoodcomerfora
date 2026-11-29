@@ -16,8 +16,10 @@ import {
   Trash2,
   PanelRightClose,
 } from 'lucide-react';
+import { getRestaurantById } from '../data/mockData.ts';
 import type {
   AiSource,
+  BirthdayCrmOptIn,
   CloudSyncStatus,
   CrmCampaign,
   JourneyAct,
@@ -29,6 +31,7 @@ import type {
   VisitHistoryRecord,
 } from '../types/journey.ts';
 import {
+  calculateBirthdayBenefitSummary,
   calculateOrderMetrics,
   calculateTableEconomicsSummary,
   calculateTableSplit,
@@ -46,6 +49,7 @@ interface LiveDataPanelProps {
   orderItems: OrderItem[];
   tableReviews: TableReview[];
   tablePayments: TablePaymentRecord[];
+  birthdayOptIns?: BirthdayCrmOptIn[];
   lastCampaign: CrmCampaign | null;
   savedBenefits: SavedBenefit[];
   visitHistory: VisitHistoryRecord[];
@@ -64,6 +68,7 @@ export function LiveDataPanel({
   orderItems,
   tableReviews,
   tablePayments,
+  birthdayOptIns = [],
   lastCampaign,
   savedBenefits,
   visitHistory,
@@ -87,11 +92,44 @@ export function LiveDataPanel({
     [orderItems, tableGuests]
   );
   const split = isCollaborative ? fullSplit : null;
-  const paymentStatus = useMemo(
-    () => computeTablePaymentStatus(tablePayments, tableGuests, fullSplit),
-    [tablePayments, tableGuests, fullSplit]
+  const restaurant = useMemo(
+    () => (reservation ? getRestaurantById(reservation.restaurantId) : null),
+    [reservation]
   );
-  const realTableTotal = split ? split.tableTotal : metrics.finalTicket;
+  const birthdaySummary = useMemo(
+    () =>
+      calculateBirthdayBenefitSummary({
+        isBirthdayReservation: reservation?.isBirthdayReservation,
+        restaurantBirthdayEligible: Boolean(restaurant?.birthdayFreeFor8),
+        birthdayMaxCap:
+          reservation?.birthdayMaxCap ?? restaurant?.birthdayMaxCap,
+        tableGuests,
+        split: fullSplit,
+      }),
+    [
+      reservation?.isBirthdayReservation,
+      reservation?.birthdayMaxCap,
+      restaurant?.birthdayFreeFor8,
+      restaurant?.birthdayMaxCap,
+      tableGuests,
+      fullSplit,
+    ]
+  );
+  const paymentStatus = useMemo(
+    () =>
+      computeTablePaymentStatus(
+        tablePayments,
+        tableGuests,
+        fullSplit,
+        birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
+      ),
+    [tablePayments, tableGuests, fullSplit, birthdaySummary.isGoalReached, birthdaySummary.netTableTotal]
+  );
+  const realTableTotal = birthdaySummary.isGoalReached
+    ? birthdaySummary.netTableTotal
+    : split
+      ? split.tableTotal
+      : metrics.finalTicket;
   const tableEconomics = useMemo(
     () =>
       tableReviews.length > 0
@@ -381,6 +419,122 @@ export function LiveDataPanel({
               >
                 Pagamento unificado selecionado: {formatBRL(paymentStatus.remainingTableAmount || split.tableTotal)} (conta toda)
               </p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 1.6. Birthday 8/8 Partner Margin & CRM Cascade */}
+      {reservation && birthdaySummary.isActive && (
+        <div
+          data-testid="panel-birthday-economics"
+          className="rounded-2xl border border-amber-300/90 dark:border-amber-800/80 bg-white dark:bg-[#18181B] p-4 space-y-3 transition-colors duration-500"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] flex items-center gap-1.5">
+              <span aria-hidden="true">🎂</span>
+              <span>Aniversário 8/8 &amp; Margem do Parceiro</span>
+            </h3>
+            <span
+              className={`text-[11px] font-bold px-2 py-0.5 rounded-md tabular-nums shrink-0 ${
+                birthdaySummary.isGoalReached
+                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                  : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300'
+              }`}
+            >
+              {birthdaySummary.isGoalReached
+                ? `Meta batida (${birthdaySummary.confirmedGuests}/8)`
+                : `${birthdaySummary.confirmedGuests}/8 na mesa`}
+            </span>
+          </div>
+
+          <p
+            data-testid="panel-birthday-margin-headline"
+            className="text-xs font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums"
+          >
+            {birthdaySummary.isGoalReached
+              ? `${birthdaySummary.payingGuestsCount} pagantes vs. cortesia com teto de ${formatBRL(birthdaySummary.maxCap)}`
+              : `Meta de 7 pagantes vs. cortesia do aniversariante (teto ${formatBRL(birthdaySummary.maxCap)})`}
+          </p>
+
+          <div className="grid grid-cols-3 gap-2">
+            <div className="p-2.5 rounded-xl bg-[#FAF9F6] dark:bg-[#0D0D0F]">
+              <p className="text-[10px] text-[#6B7280] dark:text-[#A1A1AA]">
+                Conta Bruta
+              </p>
+              <p className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums mt-0.5">
+                {formatBRL(fullSplit.tableTotal)}
+              </p>
+            </div>
+            <div className="p-2.5 rounded-xl bg-amber-50/75 dark:bg-amber-950/30">
+              <p className="text-[10px] text-amber-800 dark:text-amber-300">
+                Cortesia (teto R$ {birthdaySummary.maxCap})
+              </p>
+              <p
+                data-testid="panel-birthday-discount"
+                className="font-display text-sm font-bold text-amber-800 dark:text-amber-300 tabular-nums mt-0.5"
+              >
+                -{formatBRL(birthdaySummary.discountAmount)}
+              </p>
+            </div>
+            <div className="p-2.5 rounded-xl bg-emerald-50/75 dark:bg-emerald-950/30">
+              <p className="text-[10px] text-emerald-800 dark:text-emerald-300">
+                Líquido Parceiro
+              </p>
+              <p
+                data-testid="panel-birthday-net-total"
+                className="font-display text-sm font-extrabold text-emerald-700 dark:text-emerald-400 tabular-nums mt-0.5"
+              >
+                {formatBRL(birthdaySummary.netTableTotal)}
+              </p>
+            </div>
+          </div>
+
+          {birthdaySummary.isGoalReached && fullSplit.tableTotal > 0 && (
+            <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] leading-relaxed tabular-nums">
+              Margem protegida: cortesia equivale a{' '}
+              <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
+                {birthdaySummary.courtesyShareOfTablePercent}%
+              </strong>{' '}
+              da conta total ({birthdaySummary.payingGuestsCount} pagantes somando{' '}
+              <strong className="text-[#1A1A1A] dark:text-[#F4F4F5]">
+                {formatBRL(birthdaySummary.payingGuestsGrossRevenue)}
+              </strong>
+              ).
+            </p>
+          )}
+
+          {/* CRM Cascade Opt-Ins */}
+          <div
+            data-testid="panel-birthday-crm-list"
+            className="pt-2.5 border-t border-[#E8E6E1] dark:border-[#27272A] space-y-1.5"
+          >
+            <div className="flex items-center justify-between gap-2 text-[11px]">
+              <span className="font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
+                Efeito Cascata (CRM Aniversariantes)
+              </span>
+              <span className="font-bold text-[#EA1D2C] tabular-nums">
+                {birthdayOptIns.length}{' '}
+                {birthdayOptIns.length === 1 ? 'opt-in' : 'opt-ins'}
+              </span>
+            </div>
+            {birthdayOptIns.length === 0 ? (
+              <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA]">
+                Convidados podem cadastrar dia/mês no pós-visita para gerar novas mesas de 8 no futuro.
+              </p>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {birthdayOptIns.map((opt) => (
+                  <span
+                    key={opt.guestId}
+                    data-testid={`panel-birthday-optin-${opt.guestId}`}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900/60 text-[11px] font-semibold text-amber-950 dark:text-amber-200 tabular-nums"
+                  >
+                    <span>🎂 {opt.guestName}</span>
+                    <span>· {opt.birthDayMonth}</span>
+                  </span>
+                ))}
+              </div>
             )}
           </div>
         </div>

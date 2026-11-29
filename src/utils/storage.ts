@@ -24,6 +24,7 @@ export const DEFAULT_JOURNEY_STATE: PersistedJourneyState = {
   orderItems: [],
   tableReviews: [],
   tablePayments: [],
+  birthdayOptIns: [],
   sommelierRecommendation: null,
   rating: 5,
   feedbackTags: [],
@@ -126,6 +127,10 @@ export function loadJourneyState(): PersistedJourneyState {
       tablePayments:
         validReservation && Array.isArray(parsed.tablePayments)
           ? parsed.tablePayments
+          : [],
+      birthdayOptIns:
+        validReservation && Array.isArray(parsed.birthdayOptIns)
+          ? parsed.birthdayOptIns
           : [],
       sommelierRecommendation: validReservation ? parsed.sommelierRecommendation ?? null : null,
       feedbackTags: Array.isArray(parsed.feedbackTags) ? parsed.feedbackTags : [],
