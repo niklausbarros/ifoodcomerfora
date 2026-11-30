@@ -1445,16 +1445,65 @@ export function Act2InHall({
           )}
 
           <div className="p-3.5 flex items-center justify-between gap-3">
-            <div className="min-w-0">
+            <div className="min-w-0 flex-1">
               {isCollaborative ? (
                 <>
-                  <div className="flex items-center gap-1.5 flex-wrap">
-                    <p
-                      data-testid="comanda-total"
-                      className="font-display text-base font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight"
+                  <p
+                    data-testid="active-guest-share"
+                    className="font-display text-base sm:text-lg font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight"
+                  >
+                    Sua parte: {formatBRL(activeGuestSplit?.totalShare ?? 0)}
+                  </p>
+                  <div className="flex items-center gap-1.5 flex-wrap mt-1 text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                    <span data-testid="comanda-total" className="whitespace-nowrap">
+                      Total da mesa:{' '}
+                      <strong className="font-semibold text-[#1A1A1A] dark:text-[#E4E4E7]">
+                        {formatBRL(split.tableTotal)}
+                      </strong>
+                    </span>
+                    <span aria-hidden="true" className="opacity-50">
+                      ·
+                    </span>
+                    <span
+                      data-testid="comanda-item-count"
+                      className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[10px] font-bold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums whitespace-nowrap"
                     >
-                      Total da mesa: {formatBRL(split.tableTotal)}
-                    </p>
+                      {metrics.totalItems}{' '}
+                      {metrics.totalItems === 1 ? 'item' : 'itens'}
+                    </span>
+                    {orderItems.length > 0 && (
+                      <>
+                        <span aria-hidden="true" className="opacity-50">
+                          ·
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setShowComandaDrawer((prev) => !prev)}
+                          data-testid="toggle-comanda-drawer"
+                          className="text-[11px] font-semibold text-[#EA1D2C] inline-flex items-center gap-0.5 whitespace-nowrap cursor-pointer hover:underline"
+                        >
+                          <span>
+                            {showComandaDrawer ? 'Ocultar' : 'Ver itens'}
+                          </span>
+                          {showComandaDrawer ? (
+                            <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                          ) : (
+                            <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                          )}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <p
+                    data-testid="comanda-total"
+                    className="font-display text-base sm:text-lg font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight"
+                  >
+                    Seu pedido: {formatBRL(metrics.finalTicket)}
+                  </p>
+                  <div className="flex items-center gap-1.5 flex-wrap mt-1">
                     <span
                       data-testid="comanda-item-count"
                       className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[10px] font-bold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums whitespace-nowrap"
@@ -1463,50 +1512,6 @@ export function Act2InHall({
                       {metrics.totalItems === 1 ? 'item' : 'itens'}
                     </span>
                   </div>
-                  <div className="flex items-center gap-2 flex-wrap mt-0.5">
-                    <p className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
-                      Sua parte:{' '}
-                      <strong
-                        data-testid="active-guest-share"
-                        className="text-[#1A1A1A] dark:text-[#F4F4F5]"
-                      >
-                        {formatBRL(activeGuestSplit?.totalShare ?? 0)}
-                      </strong>
-                    </p>
-                    {orderItems.length > 0 && (
-                      <button
-                        type="button"
-                        onClick={() => setShowComandaDrawer((prev) => !prev)}
-                        data-testid="toggle-comanda-drawer"
-                        className="text-[11px] font-semibold text-[#EA1D2C] inline-flex items-center gap-0.5 cursor-pointer"
-                      >
-                        <span>
-                          {showComandaDrawer ? 'Ocultar' : 'Ver comanda'}
-                        </span>
-                        {showComandaDrawer ? (
-                          <ChevronDown className="w-3 h-3" aria-hidden="true" />
-                        ) : (
-                          <ChevronUp className="w-3 h-3" aria-hidden="true" />
-                        )}
-                      </button>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <p
-                    data-testid="comanda-item-count"
-                    className="text-xs text-[#6B7280] dark:text-[#A1A1AA] tabular-nums"
-                  >
-                    Sua comanda ({metrics.totalItems}{' '}
-                    {metrics.totalItems === 1 ? 'item' : 'itens'})
-                  </p>
-                  <p
-                    data-testid="comanda-total"
-                    className="font-display text-lg font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight"
-                  >
-                    {formatBRL(metrics.finalTicket)}
-                  </p>
                 </>
               )}
             </div>
