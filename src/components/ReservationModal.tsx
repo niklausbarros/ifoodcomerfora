@@ -28,7 +28,10 @@ import {
   MEAL_PERIOD_SLOTS,
   resolveEffectiveMealPeriod,
 } from '../utils/mealIntent.ts';
-import { MAX_GUESTS_PER_TABLE } from '../utils/metrics.ts';
+import {
+  deduplicateCompanionsAgainstHost,
+  MAX_GUESTS_PER_TABLE,
+} from '../utils/metrics.ts';
 import {
   getBookingBenefitForRestaurant,
   getUpcomingReservationDays,
@@ -276,16 +279,26 @@ export function ReservationModal({
               </p>
 
               {(initialGuests || extractedCompanions.length > 0) &&
-                guests === clampedInitialGuests && (
-                  <p
-                    data-testid="prefilled-guests-note"
-                    className="text-[11px] text-center text-emerald-700 dark:text-emerald-400 font-medium -mt-2"
-                  >
-                    {extractedCompanions.length > 0
-                      ? `Puxamos ${guests} pessoas (Você + ${extractedCompanions.map((c) => c.name).join(', ')}) direto da sua busca — toque acima pra ajustar até 10.`
-                      : `Puxamos ${guests} ${guests === 1 ? 'pessoa' : 'pessoas'} direto da sua busca — toque acima pra ajustar até 10.`}
-                  </p>
-                )}
+                guests === clampedInitialGuests && (() => {
+                  const previewCompanions = deduplicateCompanionsAgainstHost(
+                    extractedCompanions,
+                    isBirthdayReservation ? birthdayHostName : ''
+                  );
+                  const hostLabel =
+                    isBirthdayReservation && birthdayHostName.trim()
+                      ? birthdayHostName.trim()
+                      : 'Você';
+                  return (
+                    <p
+                      data-testid="prefilled-guests-note"
+                      className="text-[11px] text-center text-emerald-700 dark:text-emerald-400 font-medium -mt-2"
+                    >
+                      {previewCompanions.length > 0
+                        ? `Puxamos ${guests} pessoas (${hostLabel} + ${previewCompanions.map((c) => c.name).join(', ')}) direto da sua busca — toque acima pra ajustar até 10.`
+                        : `Puxamos ${guests} ${guests === 1 ? 'pessoa' : 'pessoas'} direto da sua busca — toque acima pra ajustar até 10.`}
+                    </p>
+                  );
+                })()}
 
               {/* Meal Period Selector Pills (Almoço | Happy Hour | Jantar) */}
               <div className="space-y-2.5">

@@ -146,9 +146,7 @@ export function LiveDataPanel({
       reservation?.birthdayHostName,
     ]
   );
-  const isTableSettled =
-    paymentStatus.isFullySettled ||
-    (tablePayments.length > 0 && transparency.pendingRows.length === 0);
+  const isTableSettled = paymentStatus.isTableFullyClosed;
   const realTableTotal = birthdaySummary.isGoalReached
     ? birthdaySummary.netTableTotal
     : split

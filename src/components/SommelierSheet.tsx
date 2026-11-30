@@ -29,6 +29,7 @@ interface SommelierSheetProps {
   activeGuest: TableGuest;
   activeGuestLabel?: string;
   isCollaborative: boolean;
+  disableSharedOrdering?: boolean;
   activeRestrictions: DietaryRestriction[];
   menuItems: MenuItem[];
   orderItems: OrderItem[];
@@ -44,6 +45,7 @@ export function SommelierSheet({
   activeGuest,
   activeGuestLabel,
   isCollaborative,
+  disableSharedOrdering = false,
   activeRestrictions,
   menuItems,
   orderItems,
@@ -147,12 +149,20 @@ export function SommelierSheet({
           {isCollaborative && (
             <button
               type="button"
+              disabled={disableSharedOrdering}
               onClick={() => handleAddFromSheet(item, true)}
+              title={
+                disableSharedOrdering
+                  ? 'Divisão geral bloqueada porque um participante já pagou'
+                  : undefined
+              }
               aria-label={`Dividir ${item.name} com a mesa`}
-              className="h-10 px-3 rounded-xl border border-[#EA1D2C]/40 text-[#EA1D2C] hover:bg-[#EA1D2C]/10 text-xs font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+              className="h-10 px-3 rounded-xl border border-[#EA1D2C]/40 text-[#EA1D2C] hover:bg-[#EA1D2C]/10 disabled:opacity-40 disabled:cursor-not-allowed disabled:hover:bg-transparent text-xs font-semibold inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
             >
               <Users className="w-3.5 h-3.5" aria-hidden="true" />
-              <span>Dividir c/ mesa</span>
+              <span>
+                {disableSharedOrdering ? 'Divisão bloqueada' : 'Dividir c/ mesa'}
+              </span>
             </button>
           )}
 

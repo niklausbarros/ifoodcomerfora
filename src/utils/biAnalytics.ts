@@ -620,13 +620,7 @@ export function computeBiAnalytics(
     });
 
     const grossConsumption = roundMoney(split.tableTotal);
-    const itemsTotal = roundMoney(
-      birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : split.tableTotal
-    );
-
-    const isTableSettledByCoherence =
-      paymentStatus.isFullySettled ||
-      (table.tablePayments.length > 0 && transparency.pendingRows.length === 0);
+    const isTableSettledByCoherence = paymentStatus.isTableFullyClosed;
 
     const birthdayCourtesyApplied =
       table.tablePayments.some(
@@ -637,7 +631,12 @@ export function computeBiAnalytics(
       ) ||
       (birthdaySummary.isGoalReached &&
         birthdaySummary.discountAmount > 0 &&
-        isTableSettledByCoherence);
+        isTableSettledByCoherence &&
+        transparency.birthdayCheckout.allOtherGuestsPaid);
+
+    const itemsTotal = roundMoney(
+      birthdayCourtesyApplied ? birthdaySummary.netTableTotal : split.tableTotal
+    );
 
     const birthdayDiscountAmount = birthdayCourtesyApplied
       ? roundMoney(birthdaySummary.discountAmount)
@@ -779,8 +778,8 @@ export function computeBiAnalytics(
       paymentStatusLabel = `🟢 Quitado 100%`;
     } else if (hasConfirmedPayments) {
       statusCategory = 'partial';
-      const paidCnt = transparency.paidPayingGuestsCount;
-      const totalCnt = Math.max(paidCnt, transparency.payingGuestsCount);
+      const paidCnt = paymentStatus.paidGuestIds.length;
+      const totalCnt = Math.max(paidCnt, guestsCount);
       statusBadge = `🟡 Parcial (${paidCnt}/${totalCnt} pagos)`;
       paymentMethodLabel =
         realFinancialMethods.join(' + ') || allMethods.join(' + ') || 'Parcial';

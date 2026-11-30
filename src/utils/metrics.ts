@@ -281,35 +281,70 @@ export function buildGuestOccupiedWarningMessage(guestName: string): string {
 }
 
 
+export function normalizeGuestNameKey(name: string): string {
+  return String(name || '')
+    .trim()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLocaleLowerCase('pt-BR');
+}
+
+export function deduplicateCompanionsAgainstHost(
+  companions: ExtractedCompanion[],
+  hostName?: string
+): ExtractedCompanion[] {
+  const hostKey = normalizeGuestNameKey(hostName ?? '');
+  const seen = new Set<string>(['voce']);
+  if (hostKey) seen.add(hostKey);
+
+  const unique: ExtractedCompanion[] = [];
+  for (const companion of companions) {
+    const cleanName = companion.name.trim();
+    if (!cleanName) continue;
+    const key = normalizeGuestNameKey(cleanName);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    unique.push({
+      ...companion,
+      name: cleanName,
+    });
+  }
+  return unique;
+}
+
 export function buildInitialTableGuests(
   guestCount: number,
   hostRestrictions: DietaryRestriction[],
-  extractedCompanions: ExtractedCompanion[] = []
+  extractedCompanions: ExtractedCompanion[] = [],
+  options?: {
+    hostName?: string;
+    isBirthdayPerson?: boolean;
+  }
 ): TableGuest[] {
   const safeCount = Math.max(1, Math.min(MAX_GUESTS_PER_TABLE, Math.round(guestCount) || 1));
+  const cleanHostName = options?.hostName?.trim() || '';
   const list: TableGuest[] = [
     {
       id: 'host',
-      name: 'Você',
+      name: cleanHostName || 'Você',
       isHost: true,
+      ...(options?.isBirthdayPerson ? { isBirthdayPerson: true } : {}),
       restrictions: [...hostRestrictions],
     },
   ];
 
-  const usedNames = new Set<string>(['você', 'voce']);
+  const dedupedCompanions = deduplicateCompanionsAgainstHost(
+    extractedCompanions,
+    cleanHostName
+  );
 
   // 1. Fill seats first with real companions explicitly extracted from the user's search
-  for (const companion of extractedCompanions) {
+  //    (excluding any duplicate matching the host/birthday person name, case-insensitive)
+  for (const companion of dedupedCompanions) {
     if (list.length >= safeCount) break;
-    const cleanName = companion.name.trim();
-    if (!cleanName) continue;
-    const key = cleanName.toLocaleLowerCase('pt-BR');
-    if (usedNames.has(key)) continue;
-    usedNames.add(key);
-
     list.push({
       id: `guest-${list.length + 1}`,
-      name: cleanName,
+      name: companion.name,
       isHost: false,
       restrictions: [...companion.restrictions],
     });
@@ -593,9 +628,45 @@ export interface TablePaymentStatusSummary {
   totalPaidAmount: number;
   alreadyPaidByIndividuals: number;
   remainingTableAmount: number;
+  isTableFullyClosed: boolean;
   isFullySettled: boolean;
   isPartiallyPaid: boolean;
   guestStatuses: GuestPaymentStatusRow[];
+}
+
+export interface GuestSessionLockState {
+  isTableFullyClosed: boolean;
+  isMyPartPaid: boolean;
+  isMenuLockedForMe: boolean;
+  hasPartialPayment: boolean;
+}
+
+/**
+ * Separates per-session payment lock (`isMyPartPaid`) from table-wide closure (`isTableFullyClosed`).
+ * - An individual payment locks ONLY the paying participant's session (`isMyPartPaid = true`).
+ * - Other participants who have not paid yet keep Act 2 completely unlocked for individual orders.
+ * - `hasPartialPayment` disables only "Dividir com a mesa" so already-paid shares cannot change retroactively.
+ */
+export function computeGuestSessionLockState(
+  paymentStatus: TablePaymentStatusSummary,
+  lockedGuestId: string
+): GuestSessionLockState {
+  const isTableFullyClosed = paymentStatus.isTableFullyClosed;
+  const isMyPartPaid = Boolean(
+    lockedGuestId &&
+      (paymentStatus.paidGuestIds.includes(lockedGuestId) ||
+        paymentStatus.ownPaymentByGuestId[lockedGuestId] ||
+        paymentStatus.coveredByOtherPaymentByGuestId[lockedGuestId])
+  );
+  const isMenuLockedForMe = isTableFullyClosed || isMyPartPaid;
+  const hasPartialPayment =
+    !isTableFullyClosed && paymentStatus.paidGuestIds.length > 0;
+  return {
+    isTableFullyClosed,
+    isMyPartPaid,
+    isMenuLockedForMe,
+    hasPartialPayment,
+  };
 }
 
 export function getPaymentMethodLabel(method: TablePaymentMethod): string {
@@ -685,15 +756,19 @@ export function computeTablePaymentStatus(
 
   const paidGuestIds = guestStatuses.filter((g) => g.paid).map((g) => g.guestId);
   const hasAnyPayment = tablePayments.length > 0;
-  const guestsWithConsumption = guestStatuses.filter((g) => g.shareAmount > 0);
-  const allConsumingGuestsSettled =
+  // Table is ONLY fully closed when:
+  // 1) Someone paid with scope === 'full'; OR
+  // 2) EVERY participant on the table (guests.every) has a recorded payment (as payerGuestId or in coveredGuestIds).
+  // Guests still at R$ 0,00 without payment are "Aguardando pedido / Em aberto na mesa", NEVER settled!
+  const allGuestsSettled =
     hasAnyPayment &&
-    (guestsWithConsumption.length > 0
-      ? guestsWithConsumption.every((g) => g.paid)
-      : guestStatuses.every((g) => g.paid));
+    guestStatuses.length > 0 &&
+    guestStatuses.every((g) => g.paid);
 
-  const isFullySettled = Boolean(fullPayment) || allConsumingGuestsSettled;
-  const isPartiallyPaid = !isFullySettled && hasAnyPayment && paidGuestIds.length > 0;
+  const isTableFullyClosed = Boolean(fullPayment) || allGuestsSettled;
+  const isFullySettled = isTableFullyClosed;
+  const isPartiallyPaid =
+    !isTableFullyClosed && hasAnyPayment && paidGuestIds.length > 0;
 
   const targetTableTotal =
     typeof effectiveTableTotalOverride === 'number' &&
@@ -701,7 +776,7 @@ export function computeTablePaymentStatus(
       ? Math.max(0, effectiveTableTotalOverride)
       : split.tableTotal;
 
-  const remainingTableAmount = isFullySettled
+  const remainingTableAmount = isTableFullyClosed
     ? 0
     : Math.max(
         0,
@@ -718,6 +793,7 @@ export function computeTablePaymentStatus(
     totalPaidAmount,
     alreadyPaidByIndividuals,
     remainingTableAmount,
+    isTableFullyClosed,
     isFullySettled,
     isPartiallyPaid,
     guestStatuses,
@@ -744,6 +820,12 @@ export interface TableTransparencyPendingRow {
   isCourtesyDifference?: boolean;
 }
 
+export interface TableTransparencyNotOrderedRow {
+  guestId: string;
+  name: string;
+  isBirthdayHost: boolean;
+}
+
 export interface BirthdayHostCheckoutSummary {
   isBirthdayGoalReached: boolean;
   isCurrentUserBirthdayHost: boolean;
@@ -756,6 +838,7 @@ export interface BirthdayHostCheckoutSummary {
   courtesyAmount: number;
   hostRemainingAfterCourtesy: number;
   otherGuestsPending: TableTransparencyPendingRow[];
+  otherGuestsNotOrdered: TableTransparencyNotOrderedRow[];
   allOtherGuestsPaid: boolean;
   hostSettled: boolean;
   birthdayCourtesyConfirmed: boolean;
@@ -767,16 +850,18 @@ export interface TableTransparencySummary {
   allPayingGuestsSettled: boolean;
   paidRows: TableTransparencyPaidRow[];
   pendingRows: TableTransparencyPendingRow[];
+  notOrderedRows: TableTransparencyNotOrderedRow[];
   birthdayCheckout: BirthdayHostCheckoutSummary;
 }
 
 /**
- * Computes real-time payment transparency ("Já pagaram" vs "Faltam pagar") and
- * the anti-fraud Birthday Host unlock state:
- * - Zero-consumption guests (R$ 0) are NEVER listed in "Faltam pagar" and NEVER block birthday courtesy.
+ * Computes real-time payment transparency ("Já pagaram", "Faltam pagar", and "Ainda não pediram")
+ * plus the strict anti-fraud Birthday Host unlock state:
+ * - Zero-consumption guests (R$ 0) are tracked separately in `notOrderedRows` / `otherGuestsNotOrdered`
+ *   ("Ainda não pediram") and are NEVER treated as settled.
  * - Guests covered by 'full' or 'remaining' payments (via coveredGuestIds) are immediately marked settled.
- * - Birthday host courtesy (up to maxCap, e.g. R$ 120) ONLY unlocks when ALL other paying guests
- *   (consumption > 0) have settled their shares.
+ * - On an 8+ birthday table, the host's courtesy ONLY unlocks when ALL non-host guests (at least 7)
+ *   have BOTH consumption > 0 AND are in `paidGuestIds`.
  */
 export function computeTableTransparencyAndBirthdayCheckout(params: {
   tableGuests: TableGuest[];
@@ -832,17 +917,30 @@ export function computeTableTransparencyAndBirthdayCheckout(params: {
 
   const paidSet = new Set(paymentStatus.paidGuestIds);
 
-  // Non-host guests pending settlement (strictly consumption > 0 AND not settled/covered)
+  // Classify all non-host guests into:
+  // - otherGuestsNotOrdered: R$ 0,00 (haven't ordered yet — blocks 8/8 birthday courtesy!)
+  // - otherGuestsPending: consumption > 0 and not yet in paidGuestIds
+  // - settled paying peer: consumption > 0 AND in paidGuestIds
   const nonHostGuests = guests
     .map((guest, idx) => ({ guest, idx }))
     .filter(({ guest }) => !guest.isHost);
 
   const otherGuestsPending: TableTransparencyPendingRow[] = [];
+  const otherGuestsNotOrdered: TableTransparencyNotOrderedRow[] = [];
   for (const { guest, idx } of nonHostGuests) {
-    if (paidSet.has(guest.id)) continue;
     const splitRow = split.byGuest.find((r) => r.guestId === guest.id);
     const owed = Number(Math.max(0, splitRow?.totalShare ?? 0).toFixed(2));
-    if (owed <= 0) continue; // Zero-consumption guest NEVER listed in Faltam pagar nor blocks birthday courtesy
+    const isPaid = paidSet.has(guest.id);
+    if (owed <= 0) {
+      // Strictly track zero-consumption peers so they NEVER unlock birthday courtesy prematurely
+      otherGuestsNotOrdered.push({
+        guestId: guest.id,
+        name: getGuestDisplayLabel(guest, idx),
+        isBirthdayHost: false,
+      });
+      continue;
+    }
+    if (isPaid) continue;
     otherGuestsPending.push({
       guestId: guest.id,
       name: getGuestDisplayLabel(guest, idx),
@@ -851,14 +949,19 @@ export function computeTableTransparencyAndBirthdayCheckout(params: {
     });
   }
 
-  const allOtherGuestsPaid = otherGuestsPending.length === 0;
+  // Strict anti-fraud birthday rule: ALL non-host guests (min 7) MUST have consumption > 0 AND be paid
+  const allOtherGuestsPaid = isBirthdayGoalReached
+    ? nonHostGuests.length >= BIRTHDAY_GOAL_GUESTS - 1 &&
+      otherGuestsNotOrdered.length === 0 &&
+      otherGuestsPending.length === 0
+    : otherGuestsPending.length === 0 && otherGuestsNotOrdered.length === 0;
   const hostOwnPayment = paymentStatus.ownPaymentByGuestId[hostGuest.id] ?? null;
   const hostSettled = paidSet.has(hostGuest.id);
   const birthdayCourtesyConfirmed = Boolean(
     hostOwnPayment?.method === 'birthday_courtesy' ||
       hostOwnPayment?.scope === 'birthday_courtesy' ||
       hostOwnPayment?.scope === 'birthday_excess' ||
-      (isBirthdayGoalReached && hostSettled && courtesyAmount > 0)
+      (isBirthdayGoalReached && allOtherGuestsPaid && hostSettled && courtesyAmount > 0)
   );
 
   // Build "✅ Já pagaram" rows from actual own payments (each real payment transaction shown once)
@@ -911,28 +1014,54 @@ export function computeTableTransparencyAndBirthdayCheckout(params: {
     }
   }
 
-  // Paying counters (only guests who actually consumed > 0 or already paid)
-  const payingCandidates = isBirthdayGoalReached
-    ? nonHostGuests.filter(({ guest }) => {
+  // Build "⏳ Ainda não pediram" rows (guests with R$ 0,00 not settled by a full payment)
+  const notOrderedRows: TableTransparencyNotOrderedRow[] = [];
+  if (!paymentStatus.isTableFullyClosed) {
+    if (!isBirthdayGoalReached && !hostSettled && hostIndividualTotal <= 0) {
+      notOrderedRows.push({
+        guestId: hostGuest.id,
+        name: getGuestDisplayLabel(hostGuest, hostIdx),
+        isBirthdayHost: Boolean(hostGuest.isBirthdayPerson || isBirthdayReservation),
+      });
+    }
+    for (const row of otherGuestsNotOrdered) {
+      if (!paidSet.has(row.guestId)) {
+        notOrderedRows.push(row);
+      }
+    }
+  }
+
+  // Paying counters
+  let payingGuestsCount: number;
+  let paidPayingGuestsCount: number;
+  let allPayingGuestsSettled: boolean;
+
+  if (isBirthdayGoalReached) {
+    // On an 8+ birthday table, all non-host guests (7+) must consume > 0 and pay
+    payingGuestsCount = nonHostGuests.length;
+    paidPayingGuestsCount = nonHostGuests.filter(({ guest }) => {
+      const row = split.byGuest.find((r) => r.guestId === guest.id);
+      return (row?.totalShare ?? 0) > 0 && paidSet.has(guest.id);
+    }).length;
+    allPayingGuestsSettled = allOtherGuestsPaid && pendingRows.length === 0;
+  } else {
+    const payingCandidates = guests
+      .map((guest, idx) => ({ guest, idx }))
+      .filter(({ guest }) => {
         const row = split.byGuest.find((r) => r.guestId === guest.id);
         return (row?.totalShare ?? 0) > 0 || paidSet.has(guest.id);
-      })
-    : guests
-        .map((guest, idx) => ({ guest, idx }))
-        .filter(({ guest }) => {
-          const row = split.byGuest.find((r) => r.guestId === guest.id);
-          return (row?.totalShare ?? 0) > 0 || paidSet.has(guest.id);
-        });
-
-  const payingGuestsCount = payingCandidates.length;
-  const paidPayingGuestsCount = payingCandidates.filter(({ guest }) =>
-    paidSet.has(guest.id)
-  ).length;
-
-  const allPayingGuestsSettled =
-    payingGuestsCount > 0
-      ? paidPayingGuestsCount >= payingGuestsCount && pendingRows.length === 0
-      : paymentStatus.hasAnyPayment;
+      });
+    payingGuestsCount = payingCandidates.length;
+    paidPayingGuestsCount = payingCandidates.filter(({ guest }) =>
+      paidSet.has(guest.id)
+    ).length;
+    allPayingGuestsSettled =
+      paymentStatus.isTableFullyClosed ||
+      (payingGuestsCount > 0 &&
+        paidPayingGuestsCount >= payingGuestsCount &&
+        pendingRows.length === 0 &&
+        notOrderedRows.length === 0);
+  }
 
   return {
     payingGuestsCount,
@@ -940,6 +1069,7 @@ export function computeTableTransparencyAndBirthdayCheckout(params: {
     allPayingGuestsSettled,
     paidRows,
     pendingRows,
+    notOrderedRows,
     birthdayCheckout: {
       isBirthdayGoalReached,
       isCurrentUserBirthdayHost,
@@ -952,6 +1082,7 @@ export function computeTableTransparencyAndBirthdayCheckout(params: {
       courtesyAmount,
       hostRemainingAfterCourtesy,
       otherGuestsPending,
+      otherGuestsNotOrdered,
       allOtherGuestsPaid,
       hostSettled,
       birthdayCourtesyConfirmed,
@@ -1067,8 +1198,7 @@ export function computeAct3PaymentCoherence(params: {
     ).toFixed(2)
   );
 
-  const isTableFullySettled =
-    paymentStatus.hasAnyPayment && pendingPayers.length === 0;
+  const isTableFullySettled = paymentStatus.isTableFullyClosed;
 
   const otherPendingDisplayNames = otherPendingPayers.map((p) => {
     const idx = guests.findIndex((g) => g.id === p.guestId);
@@ -1091,7 +1221,7 @@ export function computeAct3PaymentCoherence(params: {
   } else if (coveredByOtherPayment) {
     uiMode = 'covered_by_other';
   } else if (isBirthdayHost8) {
-    if (otherPendingPayers.length > 0) {
+    if (!birthdayCheckout.allOtherGuestsPaid) {
       uiMode = 'birthday_host_waiting';
     } else if (birthdayCheckout.hostRemainingAfterCourtesy <= 0) {
       uiMode = 'birthday_host_courtesy';

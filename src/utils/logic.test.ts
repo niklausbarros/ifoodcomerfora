@@ -51,8 +51,10 @@ import {
   canModifyGuestInInviteModal,
   canSessionClaimGuest,
   computeAct3PaymentCoherence,
+  computeGuestSessionLockState,
   computeTablePaymentStatus,
   computeTableTransparencyAndBirthdayCheckout,
+  deduplicateCompanionsAgainstHost,
   DEFAULT_BIRTHDAY_MAX_CAP,
   detectBirthdayIntent,
   formatBirthdayDayMonthInput,
@@ -2934,7 +2936,7 @@ test('28. State Coherence Refactoring (Acts 1-3) & Faithful BI Dashboard (closin
   // Build 4 tables for BI verification:
   // 1) Solo table (paid R$ 120 via Pix) -> 'solo', Quitado 100%
   // 2) Mixed remaining table (paid R$ 100 Pix + R$ 300 Card = R$ 400) -> 'mixed_remaining', Quitado 100%
-  // 3) Partial table (Host paid R$ 120 Pix, Emanuel R$ 80 pending, Camila R$ 0 ignored) -> 'divided', Parcial (1/2 pagos)
+  // 3) Partial table (Host paid R$ 120 Pix, Emanuel R$ 80 pending, Camila R$ 0 open) -> 'divided', Parcial (1/3 pagos)
   // 4) Open table (no payment yet) -> Em aberto
   // 5) Birthday 8/8 table (7 paid R$ 100 Pix = R$ 700, Host courtesy R$ 0 abatendo R$ 95) -> 'divided', Quitado 100%, Cortesia R$ 95
   const makeBaseRes = (
@@ -3134,7 +3136,7 @@ test('28. State Coherence Refactoring (Acts 1-3) & Faithful BI Dashboard (closin
   const rowBday = bi.rows.find((r) => r.tableCode === 'IFD-9105')!;
   assert.equal(rowSolo.statusBadge, '🟢 Quitado 100%');
   assert.equal(rowMixed.statusBadge, '🟢 Quitado 100%');
-  assert.equal(rowPartial.statusBadge, '🟡 Parcial (1/2 pagos)');
+  assert.equal(rowPartial.statusBadge, '🟡 Parcial (1/3 pagos)');
   assert.equal(rowOpen.statusBadge, '⚪ Em aberto');
   assert.equal(rowBday.statusBadge, '🟢 Quitado 100%');
   assert.equal(rowBday.grossConsumption, 795);
@@ -3440,3 +3442,351 @@ test('29. Lean Executive BI: restaurant & status global filters, 4 KPIs (openPen
   assert.equal(restBDetBi.kpis.gmvNetPaid, 0);
   assert.equal(restBDetBi.tableRows.length, 0);
 });
+
+test('30. Premature table-closure fix, strict 8/8 birthday anti-fraud lock, shared-only lock after partial payment, birthday host deduplication, and BI 1/8 partial badge', () => {
+  const bdayRest = RESTAURANTS.find((r) => r.birthdayFreeFor8) ?? RESTAURANTS[0];
+
+  // 1) Deduplicate birthday host name ("Julia 🎂" must NOT create duplicate "Julia")
+  const extracted = extractCompanionsFromQuery('aniversário da Julia para 8 pessoas');
+  const dedupedCompanions = deduplicateCompanionsAgainstHost(
+    [
+      ...extracted,
+      { name: 'julia', restrictions: [] },
+      { name: 'Júlia', restrictions: [] },
+      { name: 'Ana', restrictions: [] },
+      { name: 'Bruno', restrictions: [] },
+    ],
+    'Julia'
+  );
+  assert.deepEqual(
+    dedupedCompanions.map((c) => c.name),
+    ['Ana', 'Bruno']
+  );
+
+  const bdayGuests = buildInitialTableGuests(
+    8,
+    [],
+    [
+      ...extracted,
+      { name: 'Júlia', restrictions: [] },
+      { name: 'Ana', restrictions: [] },
+      { name: 'Bruno', restrictions: [] },
+    ],
+    { hostName: 'Julia', isBirthdayPerson: true }
+  );
+  assert.equal(bdayGuests.length, 8);
+  assert.equal(bdayGuests[0].name, 'Julia');
+  assert.equal(bdayGuests[0].isHost, true);
+  assert.equal(bdayGuests[0].isBirthdayPerson, true);
+  const juliaOccurrences = bdayGuests.filter(
+    (g) => g.name.trim().toLowerCase() === 'julia' || g.name.trim().toLowerCase() === 'júlia'
+  );
+  assert.equal(juliaOccurrences.length, 1, 'Birthday host Julia must appear exactly once');
+  assert.equal(bdayGuests[1].name, 'Ana');
+  assert.equal(bdayGuests[2].name, 'Bruno');
+  assert.equal(bdayGuests[3].name, '', 'Remaining slots stay blank');
+
+  // 2) Individual payment by Ana while 6 others are at R$ 0,00 MUST NOT close table or unlock birthday courtesy
+  const juliaId = bdayGuests[0].id;
+  const anaId = bdayGuests[1].id;
+  const brunoId = bdayGuests[2].id;
+
+  const partialItems = [
+    {
+      menuItemId: 101,
+      name: 'Risoto da Julia',
+      category: 'Destaque' as const,
+      price: 90,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: juliaId,
+      orderedByName: 'Julia',
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: 102,
+      name: 'Massa da Ana',
+      category: 'Prato' as const,
+      price: 80,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: anaId,
+      orderedByName: 'Ana',
+      sharedWithTable: false,
+    },
+    {
+      menuItemId: 103,
+      name: 'Peixe do Bruno',
+      category: 'Prato' as const,
+      price: 70,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: brunoId,
+      orderedByName: 'Bruno',
+      sharedWithTable: false,
+    },
+  ];
+
+  const anaPixPayment = {
+    id: `pay-${anaId}-individual`,
+    payerGuestId: anaId,
+    payerName: 'Ana',
+    scope: 'individual' as const,
+    method: 'pix' as const,
+    amount: 80,
+    coveredGuestIds: [anaId],
+    paidAt: '2026-11-29T20:10:00.000Z',
+  };
+
+  const splitPartial = calculateTableSplit(partialItems, bdayGuests);
+  const bdaySummaryPartial = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: true,
+    restaurantBirthdayEligible: true,
+    birthdayMaxCap: 120,
+    tableGuests: bdayGuests,
+    split: splitPartial,
+  });
+
+  const statusAfterAna = computeTablePaymentStatus([anaPixPayment], bdayGuests, splitPartial);
+  assert.equal(statusAfterAna.isTableFullyClosed, false, 'Individual payment must NEVER close table');
+  assert.equal(statusAfterAna.isFullySettled, false);
+
+  // Per-session lock state: Ana is locked; Bruno & Julia remain unlocked for individual orders, with shared locked
+  const anaLock = computeGuestSessionLockState(statusAfterAna, anaId);
+  assert.equal(anaLock.isMyPartPaid, true);
+  assert.equal(anaLock.isMenuLockedForMe, true);
+  assert.equal(anaLock.isTableFullyClosed, false);
+  assert.equal(anaLock.hasPartialPayment, true);
+
+  const brunoLock = computeGuestSessionLockState(statusAfterAna, brunoId);
+  assert.equal(brunoLock.isMyPartPaid, false);
+  assert.equal(brunoLock.isMenuLockedForMe, false, 'Unpaid guest Bruno keeps Act 2 menu unlocked');
+  assert.equal(brunoLock.hasPartialPayment, true, 'Shared ordering must be locked after first partial payment');
+
+  const slot4Lock = computeGuestSessionLockState(statusAfterAna, bdayGuests[3].id);
+  assert.equal(slot4Lock.isMyPartPaid, false);
+  assert.equal(slot4Lock.isMenuLockedForMe, false, 'Zero-consumption guest keeps Act 2 menu unlocked');
+  assert.equal(slot4Lock.hasPartialPayment, true);
+
+  // Birthday 8/8 anti-fraud check while 1 paid (Ana), 1 pending (Bruno), 5 not ordered (R$ 0,00)
+  const transp1 = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: bdayGuests,
+    split: splitPartial,
+    paymentStatus: statusAfterAna,
+    birthdaySummary: bdaySummaryPartial,
+    activeGuestId: juliaId,
+    isBirthdayReservation: true,
+    birthdayHostName: 'Julia',
+  });
+  assert.equal(transp1.birthdayCheckout.allOtherGuestsPaid, false);
+  assert.equal(transp1.birthdayCheckout.otherGuestsPending.length, 1);
+  assert.equal(transp1.birthdayCheckout.otherGuestsNotOrdered.length, 5);
+  assert.equal(transp1.notOrderedRows.length, 5);
+
+  const juliaCoherence1 = computeAct3PaymentCoherence({
+    tableGuests: bdayGuests,
+    split: splitPartial,
+    paymentStatus: statusAfterAna,
+    transparency: transp1,
+    birthdaySummary: bdaySummaryPartial,
+    lockedGuestId: juliaId,
+  });
+  assert.equal(
+    juliaCoherence1.uiMode,
+    'birthday_host_waiting',
+    'Julia must remain waiting when Bruno is pending and 5 friends are at R$ 0,00'
+  );
+
+  // Even after Bruno ALSO pays, 5 friends are still at R$ 0,00 -> courtesy STILL locked!
+  const brunoPixPayment = {
+    id: `pay-${brunoId}-individual`,
+    payerGuestId: brunoId,
+    payerName: 'Bruno',
+    scope: 'individual' as const,
+    method: 'pix' as const,
+    amount: 70,
+    coveredGuestIds: [brunoId],
+    paidAt: '2026-11-29T20:15:00.000Z',
+  };
+  const statusAfterBruno = computeTablePaymentStatus(
+    [anaPixPayment, brunoPixPayment],
+    bdayGuests,
+    splitPartial
+  );
+  const transpAfterBruno = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: bdayGuests,
+    split: splitPartial,
+    paymentStatus: statusAfterBruno,
+    birthdaySummary: bdaySummaryPartial,
+    activeGuestId: juliaId,
+    isBirthdayReservation: true,
+    birthdayHostName: 'Julia',
+  });
+  assert.equal(transpAfterBruno.birthdayCheckout.otherGuestsPending.length, 0);
+  assert.equal(transpAfterBruno.birthdayCheckout.otherGuestsNotOrdered.length, 5);
+  assert.equal(
+    transpAfterBruno.birthdayCheckout.allOtherGuestsPaid,
+    false,
+    'Anti-fraud: 5 friends at R$ 0,00 MUST prevent birthday courtesy unlock'
+  );
+  const juliaCoherenceAfterBruno = computeAct3PaymentCoherence({
+    tableGuests: bdayGuests,
+    split: splitPartial,
+    paymentStatus: statusAfterBruno,
+    transparency: transpAfterBruno,
+    birthdaySummary: bdaySummaryPartial,
+    lockedGuestId: juliaId,
+  });
+  assert.equal(juliaCoherenceAfterBruno.uiMode, 'birthday_host_waiting');
+  assert.equal(juliaCoherenceAfterBruno.isTableFullySettled, false);
+
+  // 3) Faithful BI status: 8-person table with only Ana paid MUST show "🟡 Parcial (1/8 pagos)"
+  const partialTableParsed = parseCloudTablePayload(
+    buildCloudTablePayload(
+      {
+        code: 'IFD-9301',
+        restaurantId: bdayRest.id,
+        restaurantName: bdayRest.name,
+        neighborhood: bdayRest.neighborhood,
+        cuisine: bdayRest.cuisine,
+        dateIso: '2026-11-29',
+        dateLabel: '29/11',
+        timeSlot: '20:00',
+        mealPeriod: 'jantar',
+        guests: bdayGuests.length,
+        seatingArea: 'Principal',
+        specialNote: '',
+        bookingBenefit: getBookingBenefitForRestaurant(bdayRest, 'jantar'),
+        restrictions: [],
+        tableGuests: bdayGuests,
+        isBirthdayReservation: true,
+        birthdayMaxCap: 120,
+        birthdayHostName: 'Julia',
+        createdAt: '2026-11-29T20:00:00.000Z',
+      },
+      partialItems,
+      [],
+      [anaPixPayment]
+    )
+  )!;
+  const biPartial = computeBiAnalytics([partialTableParsed], []);
+  assert.equal(biPartial.rows[0].statusCategory, 'partial');
+  assert.equal(biPartial.rows[0].statusBadge, '🟡 Parcial (1/8 pagos)');
+  assert.equal(biPartial.rows[0].birthdayDiscountAmount, 0, 'No premature birthday discount before all 7 friends pay');
+  assert.equal(biPartial.kpis.totalBirthdayCourtesiesCount, 0);
+
+  // 4) Once ALL 7 friends have consumption > 0 AND have paid, birthday courtesy unlocks!
+  const remaining5Guests = bdayGuests.slice(3);
+  const all8Items = [
+    ...partialItems,
+    ...remaining5Guests.map((g, i) => ({
+      menuItemId: 200 + i,
+      name: `Prato Amigo ${i + 3}`,
+      category: 'Prato' as const,
+      price: 60,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: g.id,
+      orderedByName: g.name || `Convidado ${i + 4}`,
+      sharedWithTable: false,
+    })),
+  ];
+  const all7FriendPayments = [
+    anaPixPayment,
+    brunoPixPayment,
+    ...remaining5Guests.map((g, i) => ({
+      id: `pay-${g.id}-individual`,
+      payerGuestId: g.id,
+      payerName: g.name || `Convidado ${i + 4}`,
+      scope: 'individual' as const,
+      method: 'pix' as const,
+      amount: 60,
+      coveredGuestIds: [g.id],
+      paidAt: `2026-11-29T20:2${i}:00.000Z`,
+    })),
+  ];
+
+  const splitAll8 = calculateTableSplit(all8Items, bdayGuests);
+  const bdaySummaryAll8 = calculateBirthdayBenefitSummary({
+    isBirthdayReservation: true,
+    restaurantBirthdayEligible: true,
+    birthdayMaxCap: 120,
+    tableGuests: bdayGuests,
+    split: splitAll8,
+  });
+  const statusAll7 = computeTablePaymentStatus(all7FriendPayments, bdayGuests, splitAll8);
+
+  const transpAll7 = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: bdayGuests,
+    split: splitAll8,
+    paymentStatus: statusAll7,
+    birthdaySummary: bdaySummaryAll8,
+    activeGuestId: juliaId,
+    isBirthdayReservation: true,
+    birthdayHostName: 'Julia',
+  });
+  assert.equal(transpAll7.birthdayCheckout.allOtherGuestsPaid, true);
+  assert.equal(transpAll7.birthdayCheckout.otherGuestsNotOrdered.length, 0);
+  assert.equal(transpAll7.birthdayCheckout.otherGuestsPending.length, 0);
+
+  const juliaCoherenceUnlocked = computeAct3PaymentCoherence({
+    tableGuests: bdayGuests,
+    split: splitAll8,
+    paymentStatus: statusAll7,
+    transparency: transpAll7,
+    birthdaySummary: bdaySummaryAll8,
+    lockedGuestId: juliaId,
+  });
+  assert.equal(juliaCoherenceUnlocked.uiMode, 'birthday_host_courtesy');
+
+  // After Julia claims courtesy, all 8 have payments -> isTableFullyClosed === true & BI shows Quitado 100%
+  const all8Payments = [
+    ...all7FriendPayments,
+    {
+      id: `pay-${juliaId}-birthday_courtesy`,
+      payerGuestId: juliaId,
+      payerName: 'Julia',
+      scope: 'birthday_courtesy' as const,
+      method: 'birthday_courtesy' as const,
+      amount: 0,
+      coveredGuestIds: [juliaId],
+      paidAt: '2026-11-29T20:30:00.000Z',
+    },
+  ];
+  const statusAll8 = computeTablePaymentStatus(all8Payments, bdayGuests, splitAll8);
+  assert.equal(statusAll8.isTableFullyClosed, true);
+
+  const fullTableParsed = parseCloudTablePayload(
+    buildCloudTablePayload(
+      {
+        code: 'IFD-9302',
+        restaurantId: bdayRest.id,
+        restaurantName: bdayRest.name,
+        neighborhood: bdayRest.neighborhood,
+        cuisine: bdayRest.cuisine,
+        dateIso: '2026-11-29',
+        dateLabel: '29/11',
+        timeSlot: '20:00',
+        mealPeriod: 'jantar',
+        guests: bdayGuests.length,
+        seatingArea: 'Principal',
+        specialNote: '',
+        bookingBenefit: getBookingBenefitForRestaurant(bdayRest, 'jantar'),
+        restrictions: [],
+        tableGuests: bdayGuests,
+        isBirthdayReservation: true,
+        birthdayMaxCap: 120,
+        birthdayHostName: 'Julia',
+        createdAt: '2026-11-29T20:00:00.000Z',
+      },
+      all8Items,
+      [],
+      all8Payments
+    )
+  )!;
+  const biFull = computeBiAnalytics([fullTableParsed], []);
+  assert.equal(biFull.rows[0].statusCategory, 'settled');
+  assert.equal(biFull.rows[0].statusBadge, '🟢 Quitado 100%');
+  assert.equal(biFull.rows[0].birthdayDiscountAmount, 90);
+});
+

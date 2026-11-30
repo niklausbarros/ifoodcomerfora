@@ -911,14 +911,25 @@ export function Act3PostVisit({
               <p
                 data-testid="act3-transparency-counter"
                 className={`text-[11px] font-semibold mt-0.5 tabular-nums ${
-                  transparency.allPayingGuestsSettled
+                  transparency.allPayingGuestsSettled &&
+                  transparency.notOrderedRows.length === 0
                     ? 'text-emerald-700 dark:text-emerald-400'
                     : 'text-amber-700 dark:text-amber-400'
                 }`}
               >
-                {transparency.allPayingGuestsSettled
+                {transparency.allPayingGuestsSettled &&
+                transparency.notOrderedRows.length === 0
                   ? 'Todos quitaram ✓'
-                  : `${transparency.paidPayingGuestsCount} de ${transparency.payingGuestsCount} pagantes já quitaram`}
+                  : birthdayCheckout.isBirthdayGoalReached
+                    ? `${transparency.paidPayingGuestsCount} de ${transparency.payingGuestsCount} pagantes já quitaram${
+                        birthdayCheckout.otherGuestsNotOrdered.length > 0
+                          ? ` · ${birthdayCheckout.otherGuestsNotOrdered.length} ainda não pediram`
+                          : ''
+                      }`
+                    : transparency.notOrderedRows.length > 0 &&
+                        transparency.pendingRows.length === 0
+                      ? `${paymentStatus.paidGuestIds.length} de ${tableGuests.length} quitaram · ${transparency.notOrderedRows.length} aguardando pedido`
+                      : `${transparency.paidPayingGuestsCount} de ${transparency.payingGuestsCount} pagantes já quitaram`}
               </p>
             </div>
             <span className="text-[#6B7280] dark:text-[#A1A1AA] shrink-0">
@@ -992,9 +1003,10 @@ export function Act3PostVisit({
                   </div>
                 )}
 
-              {/* ⏳ Faltam pagar OR ✅ Todos os convidados já quitaram */}
+              {/* ⏳ Ainda não pediram / 💳 Faltam pagar OR ✅ Todos os convidados já quitaram */}
               {transparency.allPayingGuestsSettled &&
-              transparency.pendingRows.length === 0 ? (
+              transparency.pendingRows.length === 0 &&
+              transparency.notOrderedRows.length === 0 ? (
                 <div
                   role="status"
                   data-testid="act3-all-guests-settled-badge"
@@ -1003,39 +1015,78 @@ export function Act3PostVisit({
                   ✅ Todos os convidados já quitaram suas partes!
                 </div>
               ) : (
-                <div data-testid="act3-transparency-pending-section" className="space-y-1.5">
-                  <p className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
-                    ⏳ Faltam pagar
-                  </p>
-                  <ul className="space-y-1">
-                    {transparency.pendingRows.map((row) => {
-                      const displayName = getDisplayGuestNameById(
-                        tableGuests,
-                        row.guestId,
-                        evaluator.id,
-                        row.name,
-                        { short: true }
-                      );
-                      return (
-                        <li
-                          key={row.guestId}
-                          data-testid={`transparency-pending-${row.guestId}`}
-                          className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-50/85 dark:bg-amber-950/35 border border-amber-300/80 dark:border-amber-800/70 text-amber-950 dark:text-amber-100"
-                        >
-                          <span className="font-semibold truncate">
-                            {displayName}
-                            {row.isBirthdayHost ? ' 🎂' : ''}
-                          </span>
-                          <span className="shrink-0 font-semibold text-[11px]">
-                            {formatBRL(row.amount)}{' '}
-                            <span className="font-normal text-amber-800 dark:text-amber-300">
-                              ({row.isCourtesyDifference ? 'Diferença' : 'Pendente'})
+                <div className="space-y-3">
+                  {transparency.notOrderedRows.length > 0 && (
+                    <div
+                      data-testid="act3-transparency-not-ordered-section"
+                      className="space-y-1.5"
+                    >
+                      <p className="text-[11px] font-bold text-[#6B7280] dark:text-[#A1A1AA]">
+                        ⏳ Ainda não pediram ({transparency.notOrderedRows.length})
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {transparency.notOrderedRows.map((row) => {
+                          const displayName = getDisplayGuestNameById(
+                            tableGuests,
+                            row.guestId,
+                            evaluator.id,
+                            row.name,
+                            { short: true }
+                          );
+                          return (
+                            <span
+                              key={row.guestId}
+                              data-testid={`transparency-not-ordered-${row.guestId}`}
+                              className="px-2.5 py-1 rounded-lg bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[11px] font-medium text-[#6B7280] dark:text-[#A1A1AA]"
+                            >
+                              {displayName}
+                              {row.isBirthdayHost ? ' 🎂' : ''} · R$ 0,00
                             </span>
-                          </span>
-                        </li>
-                      );
-                    })}
-                  </ul>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {transparency.pendingRows.length > 0 && (
+                    <div
+                      data-testid="act3-transparency-pending-section"
+                      className="space-y-1.5"
+                    >
+                      <p className="text-[11px] font-bold text-amber-700 dark:text-amber-400">
+                        💳 Faltam pagar
+                      </p>
+                      <ul className="space-y-1">
+                        {transparency.pendingRows.map((row) => {
+                          const displayName = getDisplayGuestNameById(
+                            tableGuests,
+                            row.guestId,
+                            evaluator.id,
+                            row.name,
+                            { short: true }
+                          );
+                          return (
+                            <li
+                              key={row.guestId}
+                              data-testid={`transparency-pending-${row.guestId}`}
+                              className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-amber-50/85 dark:bg-amber-950/35 border border-amber-300/80 dark:border-amber-800/70 text-amber-950 dark:text-amber-100"
+                            >
+                              <span className="font-semibold truncate">
+                                {displayName}
+                                {row.isBirthdayHost ? ' 🎂' : ''}
+                              </span>
+                              <span className="shrink-0 font-semibold text-[11px]">
+                                {formatBRL(row.amount)}{' '}
+                                <span className="font-normal text-amber-800 dark:text-amber-300">
+                                  ({row.isCourtesyDifference ? 'Diferença' : 'Pendente'})
+                                </span>
+                              </span>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
@@ -1161,40 +1212,90 @@ export function Act3PostVisit({
                       🎂 Sua cortesia de aniversário (até R$ {birthdayCheckout.maxCap}) está reservada!
                     </h2>
                     <p className="text-xs text-amber-900/90 dark:text-amber-200/90 leading-relaxed">
-                      Aguardando os demais convidados fecharem e pagarem suas partes para liberar sua conta por conta da casa.
+                      Para liberar sua conta por conta da casa, todos os {Math.max(7, tableGuests.length - 1)} convidados da mesa precisam consumir e quitar suas partes.
                     </p>
                   </div>
 
-                  <div className="space-y-1.5 pt-1 border-t border-amber-200/90 dark:border-amber-800/70">
-                    <p className="text-[11px] font-bold text-amber-900 dark:text-amber-200 tabular-nums">
-                      ⏳ Faltam pagar ({coherence.otherPendingPayers.length}{' '}
-                      {coherence.otherPendingPayers.length === 1
-                        ? 'convidado'
-                        : 'convidados'}
-                      ):
-                    </p>
-                    <div className="flex flex-wrap gap-1.5 tabular-nums">
-                      {coherence.otherPendingPayers.map((p) => (
-                        <span
-                          key={p.guestId}
-                          className="px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#18181B] border border-amber-300/80 dark:border-amber-800/70 text-[11px] font-semibold text-amber-950 dark:text-amber-100"
-                        >
-                          {p.name} — {formatBRL(p.amount)}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="pt-1 flex justify-end">
-                    <button
-                      type="button"
-                      data-testid="birthday-host-pay-rest-btn"
-                      onClick={() => onTogglePayFullTable(true)}
-                      className="text-xs font-semibold text-[#EA1D2C] hover:underline cursor-pointer"
+                  {birthdayCheckout.otherGuestsNotOrdered.length > 0 && (
+                    <div
+                      data-testid="birthday-waiting-not-ordered"
+                      className="space-y-1.5 pt-2.5 border-t border-amber-200/90 dark:border-amber-800/70"
                     >
-                      Quero pagar o restante da mesa toda agora →
-                    </button>
-                  </div>
+                      <p className="text-[11px] font-bold text-amber-900 dark:text-amber-200 tabular-nums">
+                        ⏳ Ainda não pediram ({birthdayCheckout.otherGuestsNotOrdered.length}{' '}
+                        {birthdayCheckout.otherGuestsNotOrdered.length === 1
+                          ? 'convidado'
+                          : 'convidados'}
+                        ):
+                      </p>
+                      <div className="flex flex-wrap gap-1.5">
+                        {birthdayCheckout.otherGuestsNotOrdered.map((p) => {
+                          const displayName = getDisplayGuestNameById(
+                            tableGuests,
+                            p.guestId,
+                            evaluator.id,
+                            p.name,
+                            { short: true }
+                          );
+                          return (
+                            <span
+                              key={p.guestId}
+                              className="px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#18181B] border border-amber-300/80 dark:border-amber-800/70 text-[11px] font-semibold text-amber-950 dark:text-amber-100"
+                            >
+                              {displayName}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {birthdayCheckout.otherGuestsPending.length > 0 && (
+                    <div
+                      data-testid="birthday-waiting-pending-payers"
+                      className="space-y-1.5 pt-2.5 border-t border-amber-200/90 dark:border-amber-800/70"
+                    >
+                      <p className="text-[11px] font-bold text-amber-900 dark:text-amber-200 tabular-nums">
+                        💳 Faltam pagar ({birthdayCheckout.otherGuestsPending.length}{' '}
+                        {birthdayCheckout.otherGuestsPending.length === 1
+                          ? 'convidado'
+                          : 'convidados'}
+                        ):
+                      </p>
+                      <div className="flex flex-wrap gap-1.5 tabular-nums">
+                        {birthdayCheckout.otherGuestsPending.map((p) => {
+                          const displayName = getDisplayGuestNameById(
+                            tableGuests,
+                            p.guestId,
+                            evaluator.id,
+                            p.name,
+                            { short: true }
+                          );
+                          return (
+                            <span
+                              key={p.guestId}
+                              className="px-2.5 py-1 rounded-lg bg-white/90 dark:bg-[#18181B] border border-amber-300/80 dark:border-amber-800/70 text-[11px] font-semibold text-amber-950 dark:text-amber-100"
+                            >
+                              {displayName} — {formatBRL(p.amount)}
+                            </span>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  )}
+
+                  {coherence.otherPendingPayers.length > 0 && (
+                    <div className="pt-1 flex justify-end">
+                      <button
+                        type="button"
+                        data-testid="birthday-host-pay-rest-btn"
+                        onClick={() => onTogglePayFullTable(true)}
+                        className="text-xs font-semibold text-[#EA1D2C] hover:underline cursor-pointer"
+                      >
+                        Quero pagar o restante da mesa toda agora →
+                      </button>
+                    </div>
+                  )}
                 </div>
               ) : (
                 <div className="space-y-3">
@@ -1364,7 +1465,9 @@ export function Act3PostVisit({
               data-testid="act3-last-payer-heading"
               className="font-display text-sm font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums"
             >
-              Falta apenas a sua parte:{' '}
+              {transparency.notOrderedRows.length > 0
+                ? 'Sua parte na mesa:'
+                : 'Falta apenas a sua parte:'}{' '}
               <span className="text-[#EA1D2C]">
                 {formatBRL(coherence.myRemainingAmount)}
               </span>

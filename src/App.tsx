@@ -50,8 +50,9 @@ import {
   calculateOrderMetrics,
   calculateTableSplit,
   canEditOrderItem,
+  computeGuestSessionLockState,
   computeTablePaymentStatus,
-  computeTableTransparencyAndBirthdayCheckout,
+  deduplicateCompanionsAgainstHost,
   generateReservationCode,
   getCircadianModeFromHour,
   getGuestDisplayLabel,
@@ -923,7 +924,7 @@ export default function App() {
 
   const handleConfirmReservation = useCallback(
     (restaurant: Restaurant, draft: ReservationDraftResult) => {
-      const effectiveCompanions = mergeExtractedCompanions(
+      const rawCompanions = mergeExtractedCompanions(
         journey.extractedCompanions,
         extractCompanionsFromQuery(journey.searchQuery)
       );
@@ -932,16 +933,22 @@ export default function App() {
       const cleanBirthdayHostName = draft.isBirthdayReservation
         ? draft.birthdayHostName?.trim() || ''
         : '';
+      const effectiveCompanions = deduplicateCompanionsAgainstHost(
+        rawCompanions,
+        cleanBirthdayHostName
+      );
       const generatedGuests = buildInitialTableGuests(
         draft.guests,
         journey.restrictions,
-        effectiveCompanions
+        effectiveCompanions,
+        {
+          hostName: cleanBirthdayHostName,
+          isBirthdayPerson: draft.isBirthdayReservation,
+        }
       ).map((g) =>
         g.isHost
           ? {
               ...g,
-              ...(cleanBirthdayHostName ? { name: cleanBirthdayHostName } : {}),
-              ...(draft.isBirthdayReservation ? { isBirthdayPerson: true } : {}),
               claimedBySessionId: mySessionId,
               claimedAt: nowIso,
             }
@@ -1488,12 +1495,22 @@ export default function App() {
   );
 
   const computeAppTableLockState = useCallback(
-    (current: PersistedJourneyState): {
-      isFullySettled: boolean;
+    (
+      current: PersistedJourneyState,
+      lockedGuestId: string
+    ): {
+      isTableFullyClosed: boolean;
+      isMyPartPaid: boolean;
+      isMenuLockedForMe: boolean;
       hasPartialPayment: boolean;
     } => {
       if (current.tablePayments.length === 0) {
-        return { isFullySettled: false, hasPartialPayment: false };
+        return {
+          isTableFullyClosed: false,
+          isMyPartPaid: false,
+          isMenuLockedForMe: false,
+          hasPartialPayment: false,
+        };
       }
       const guests = current.reservation?.tableGuests ?? [];
       const split = calculateTableSplit(current.orderItems, guests);
@@ -1514,21 +1531,7 @@ export default function App() {
         split,
         birthdaySummary.isGoalReached ? birthdaySummary.netTableTotal : undefined
       );
-      const transparency = computeTableTransparencyAndBirthdayCheckout({
-        tableGuests: guests,
-        split,
-        paymentStatus,
-        birthdaySummary,
-        activeGuestId: guests[0]?.id ?? 'host',
-        isBirthdayReservation: current.reservation?.isBirthdayReservation,
-        birthdayHostName: current.reservation?.birthdayHostName,
-      });
-      const isFullySettled =
-        paymentStatus.isFullySettled ||
-        (current.tablePayments.length > 0 && transparency.pendingRows.length === 0);
-      const hasPartialPayment =
-        !isFullySettled && paymentStatus.paidGuestIds.length > 0;
-      return { isFullySettled, hasPartialPayment };
+      return computeGuestSessionLockState(paymentStatus, lockedGuestId);
     },
     []
   );
@@ -1536,17 +1539,17 @@ export default function App() {
   const handleAddOrderItem = useCallback(
     (item: MenuItem, viaUpsellIA: boolean, sharedWithTable = false) => {
       const current = journeyRef.current;
-      const { isFullySettled, hasPartialPayment } =
-        computeAppTableLockState(current);
-      // Block adding any items once the table is 100% settled
-      if (isFullySettled) {
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const { isMenuLockedForMe, hasPartialPayment } =
+        computeAppTableLockState(current, lockedId);
+      // Block adding items ONLY if the table is fully closed OR this participant already paid their part
+      if (isMenuLockedForMe) {
         return;
       }
-      // Block adding shared items once at least 1 participant has already paid
+      // Block adding shared items once at least 1 participant has already paid (individual items stay 100% open!)
       if (sharedWithTable && hasPartialPayment) {
         return;
       }
-      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
       const guests = current.reservation?.tableGuests ?? [];
       const currentGuestIdxRaw = guests.findIndex((g) => g.id === lockedId);
       const currentGuestIdx = currentGuestIdxRaw >= 0 ? currentGuestIdxRaw : 0;
@@ -1634,10 +1637,10 @@ export default function App() {
   const handleDecrementOrderItem = useCallback(
     (menuItemId: number) => {
       const current = journeyRef.current;
-      if (computeAppTableLockState(current).isFullySettled) {
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      if (computeAppTableLockState(current, lockedId).isMenuLockedForMe) {
         return;
       }
-      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
       // Strictly decrement ONLY items owned by the locked session participant
       const idx = current.orderItems.findIndex(
         (o) =>
@@ -1693,13 +1696,16 @@ export default function App() {
   const handleIncrementOrderItemByIndex = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
-      if (computeAppTableLockState(current).isFullySettled) {
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const { isMenuLockedForMe, hasPartialPayment } =
+        computeAppTableLockState(current, lockedId);
+      if (isMenuLockedForMe) {
         return;
       }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
-      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
       const targetItem = current.orderItems[itemIndex];
       if (!canEditOrderItem(targetItem, lockedId)) return;
+      if (targetItem.sharedWithTable && hasPartialPayment) return;
 
       const incrementedItem: OrderItem = {
         ...targetItem,
@@ -1725,13 +1731,16 @@ export default function App() {
   const handleDecrementOrderItemByIndex = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
-      if (computeAppTableLockState(current).isFullySettled) {
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const { isMenuLockedForMe, hasPartialPayment } =
+        computeAppTableLockState(current, lockedId);
+      if (isMenuLockedForMe) {
         return;
       }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
-      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
       const targetItem = current.orderItems[itemIndex];
       if (!canEditOrderItem(targetItem, lockedId)) return;
+      if (targetItem.sharedWithTable && hasPartialPayment) return;
 
       const targetKey = getCloudOrderItemKey(targetItem);
       const updated = [...current.orderItems];
@@ -1778,14 +1787,14 @@ export default function App() {
   const handleToggleShareOrderItem = useCallback(
     (itemIndex: number) => {
       const current = journeyRef.current;
-      const { isFullySettled, hasPartialPayment } =
-        computeAppTableLockState(current);
-      if (isFullySettled || hasPartialPayment) {
+      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
+      const { isMenuLockedForMe, hasPartialPayment } =
+        computeAppTableLockState(current, lockedId);
+      if (isMenuLockedForMe || hasPartialPayment) {
         return;
       }
       if (itemIndex < 0 || itemIndex >= current.orderItems.length) return;
 
-      const lockedId = sessionLockRef.current?.guestId ?? current.activeGuestId;
       const originalItem = current.orderItems[itemIndex];
       // Strictly disallow toggling share state on another participant's item
       if (!canEditOrderItem(originalItem, lockedId)) return;
