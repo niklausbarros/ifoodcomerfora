@@ -613,6 +613,89 @@ export function buildTableInviteLink(
   return `${baseUrl}${separator}code=${encodeURIComponent(reservation.code)}&mesa=${encodeURIComponent(encoded)}`;
 }
 
+export interface TableInviteMessageParams {
+  restaurantName: string;
+  neighborhood: string;
+  time: string;
+  benefit?: string | null;
+  url: string;
+  isBirthday?: boolean;
+  hostName?: string | null;
+}
+
+function normalizeInviteHostName(hostName?: string | null): string {
+  const clean = (hostName ?? '').trim();
+  if (!clean) return '';
+  const lower = clean.toLowerCase();
+  if (lower === 'você' || lower === 'voce' || lower === 'você (titular)' || lower === 'voce (titular)') {
+    return '';
+  }
+  return clean;
+}
+
+/**
+ * Extracts the host's display name for invite messages (prioritizing birthdayHostName).
+ */
+export function resolveInviteHostName(reservation: Reservation): string {
+  const fromBirthday = normalizeInviteHostName(reservation.birthdayHostName);
+  if (fromBirthday) return fromBirthday;
+  const hostGuest = reservation.tableGuests?.find((g) => g.isHost);
+  return normalizeInviteHostName(hostGuest?.name);
+}
+
+/**
+ * Builds the invite message body WITHOUT the trailing URL (ideal for navigator.share
+ * where `url` is passed in its own field so mobile share sheets don't duplicate the link).
+ */
+export function buildTableInviteMessageWithoutUrl({
+  restaurantName,
+  neighborhood,
+  time,
+  benefit,
+  isBirthday,
+  hostName,
+}: Omit<TableInviteMessageParams, 'url'>): string {
+  const cleanHost = normalizeInviteHostName(hostName);
+  const cleanBenefit = (benefit ?? '').trim();
+
+  if (isBirthday) {
+    const header = cleanHost
+      ? `🎂 Vem comemorar o aniversário de *${cleanHost}* no *${restaurantName}* (${neighborhood}) às ${time}!`
+      : `🎂 Vem comemorar meu aniversário no *${restaurantName}* (${neighborhood}) às ${time}!`;
+    return [
+      header,
+      '🎉 Se fecharmos 8 pessoas na mesa, a conta do aniversariante sai por conta da casa.',
+      '👇 Entra na mesa pelo link pra garantir seu lugar e pedir do seu celular:',
+    ].join('\n');
+  }
+
+  const lines = [
+    `🍽️ Bora comer no *${restaurantName}* (${neighborhood}) às ${time}?`,
+  ];
+  if (cleanBenefit) {
+    lines.push(`🎁 Benefício da nossa mesa: ${cleanBenefit}`);
+  }
+  lines.push(
+    '👇 Entra na mesa pelo link pra ver o cardápio e fazer seu pedido no celular:'
+  );
+  return lines.join('\n');
+}
+
+/**
+ * Builds a complete, natural Portuguese group invite message including the table URL.
+ */
+export function buildTableInviteMessage(params: TableInviteMessageParams): string {
+  const body = buildTableInviteMessageWithoutUrl(params);
+  return `${body}\n${params.url}`;
+}
+
+/**
+ * Builds the official WhatsApp deep-link URL (`https://wa.me/?text=...`).
+ */
+export function buildWhatsAppShareUrl(message: string): string {
+  return `https://wa.me/?text=${encodeURIComponent(message)}`;
+}
+
 export interface HydratedInviteResult {
   reservation: Reservation;
   orderItems: OrderItem[];

@@ -75,13 +75,17 @@ import {
   resolveGuestCouponBasis,
 } from './metrics.ts';
 import {
-  buildTableInviteLink,
-  decodeTableInvite,
   benefitRequiresTwoOrMore,
+  buildTableInviteLink,
+  buildTableInviteMessage,
+  buildTableInviteMessageWithoutUrl,
+  buildWhatsAppShareUrl,
+  decodeTableInvite,
   encodeTableInvite,
   getBookingBenefitForRestaurant,
   getUpcomingReservationDays,
   hydrateInvitePayload,
+  resolveInviteHostName,
 } from './tableInvite.ts';
 import {
   detectMealIntent,
@@ -3944,5 +3948,101 @@ test('31. Smart default partySize=1 (Mesa Solo), explicit couple/group/birthday 
     false
   );
 });
+
+test('32. Native WhatsApp & Web Share invite message builders (normal, birthday & wa.me encoding)', () => {
+  const sampleUrl = 'https://ifoodcomerfora.vercel.app/?code=IFD-5511&mesa=abc';
+
+  // 1. Standard group invite message
+  const normalMsg = buildTableInviteMessage({
+    restaurantName: 'Mirante Mediterrâneo',
+    neighborhood: 'Paulista',
+    time: '20:00',
+    benefit: 'Sobremesa do chef',
+    url: sampleUrl,
+    isBirthday: false,
+    hostName: 'Você',
+  });
+  assert.ok(normalMsg.includes('🍽️ Bora comer no *Mirante Mediterrâneo* (Paulista) às 20:00?'));
+  assert.ok(normalMsg.includes('🎁 Benefício da nossa mesa: Sobremesa do chef'));
+  assert.ok(normalMsg.includes('👇 Entra na mesa pelo link pra ver o cardápio e fazer seu pedido no celular:'));
+  assert.ok(normalMsg.endsWith(sampleUrl));
+
+  // Without URL for Web Share API (avoids duplicate URL in native share sheets)
+  const normalWithoutUrl = buildTableInviteMessageWithoutUrl({
+    restaurantName: 'Mirante Mediterrâneo',
+    neighborhood: 'Paulista',
+    time: '20:00',
+    benefit: 'Sobremesa do chef',
+    isBirthday: false,
+  });
+  assert.equal(normalWithoutUrl.includes(sampleUrl), false);
+  assert.equal(`${normalWithoutUrl}\n${sampleUrl}`, normalMsg);
+
+  // 2. Birthday invite message with named host
+  const bdayMsg = buildTableInviteMessage({
+    restaurantName: 'Paulista Pizza Bar',
+    neighborhood: 'Paulista',
+    time: '20:30',
+    benefit: 'Entrada cortesia',
+    url: sampleUrl,
+    isBirthday: true,
+    hostName: 'Julia',
+  });
+  assert.ok(
+    bdayMsg.includes(
+      '🎂 Vem comemorar o aniversário de *Julia* no *Paulista Pizza Bar* (Paulista) às 20:30!'
+    )
+  );
+  assert.ok(
+    bdayMsg.includes(
+      '🎉 Se fecharmos 8 pessoas na mesa, a conta do aniversariante sai por conta da casa.'
+    )
+  );
+  assert.ok(
+    bdayMsg.includes(
+      '👇 Entra na mesa pelo link pra garantir seu lugar e pedir do seu celular:'
+    )
+  );
+  assert.ok(bdayMsg.endsWith(sampleUrl));
+
+  // 3. WhatsApp wa.me URL encoding round-trip
+  const waUrl = buildWhatsAppShareUrl(bdayMsg);
+  assert.ok(waUrl.startsWith('https://wa.me/?text='));
+  const decodedText = decodeURIComponent(waUrl.slice('https://wa.me/?text='.length));
+  assert.equal(decodedText, bdayMsg);
+
+  // 4. resolveInviteHostName ignores generic "Você" and prefers birthdayHostName
+  const rest = RESTAURANTS[0];
+  const resWithHost = {
+    code: 'IFD-5511',
+    restaurantId: rest.id,
+    restaurantName: rest.name,
+    neighborhood: rest.neighborhood,
+    cuisine: rest.cuisine,
+    dateIso: '2026-11-30',
+    dateLabel: '30/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 8,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: getBookingBenefitForRestaurant(rest, 'jantar'),
+    restrictions: [],
+    tableGuests: buildInitialTableGuests(8, [], [], { hostName: 'Julia', isBirthdayPerson: true }),
+    isBirthdayReservation: true,
+    birthdayHostName: 'Julia',
+    createdAt: '2026-11-30T20:00:00.000Z',
+  };
+  assert.equal(resolveInviteHostName(resWithHost), 'Julia');
+  assert.equal(
+    resolveInviteHostName({
+      ...resWithHost,
+      birthdayHostName: undefined,
+      tableGuests: buildInitialTableGuests(2, []),
+    }),
+    ''
+  );
+});
+
 
 

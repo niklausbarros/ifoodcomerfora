@@ -8,6 +8,7 @@ import {
   Check,
   SlidersHorizontal,
   UserPlus,
+  Share2,
 } from 'lucide-react';
 import { DIETARY_RESTRICTIONS } from '../data/mockData.ts';
 import type {
@@ -21,7 +22,14 @@ import {
   getDisplayGuestName,
   MAX_GUESTS_PER_TABLE,
 } from '../utils/metrics.ts';
-import { buildTableInviteLink } from '../utils/tableInvite.ts';
+import {
+  buildTableInviteLink,
+  buildTableInviteMessage,
+  buildTableInviteMessageWithoutUrl,
+  buildWhatsAppShareUrl,
+  resolveInviteHostName,
+} from '../utils/tableInvite.ts';
+import { WhatsAppIcon } from './WhatsAppIcon.tsx';
 
 interface TableInvitePanelProps {
   reservation: Reservation;
@@ -49,7 +57,7 @@ export function TableInvitePanel({
   title = 'Chame quem vai com você',
 }: TableInvitePanelProps) {
   const [expandedGuestId, setExpandedGuestId] = useState<string | null>(null);
-  const [inviteToastVisible, setInviteToastVisible] = useState(false);
+  const [toastKind, setToastKind] = useState<null | 'link' | 'invite'>(null);
   const [removeBlockedNotice, setRemoveBlockedNotice] = useState(false);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
@@ -66,15 +74,67 @@ export function TableInvitePanel({
     ? tableGuests.filter((g) => g.isHost).slice(0, 1)
     : tableGuests;
   const inviteLink = buildTableInviteLink(reservation, orderItems);
+  const inviteHostName = resolveInviteHostName(reservation);
+  const inviteMessageParams = {
+    restaurantName: reservation.restaurantName,
+    neighborhood: reservation.neighborhood,
+    time: reservation.timeSlot,
+    benefit: reservation.bookingBenefit?.badge ?? '',
+    url: inviteLink,
+    isBirthday: Boolean(reservation.isBirthdayReservation),
+    hostName: inviteHostName,
+  };
+  const whatsappUrl = buildWhatsAppShareUrl(
+    buildTableInviteMessage(inviteMessageParams)
+  );
+
+  const showToast = (kind: 'link' | 'invite') => {
+    setToastKind(kind);
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = setTimeout(() => setToastKind(null), 4500);
+  };
 
   const handleCopyInviteLink = () => {
     const freshLink = buildTableInviteLink(reservation, orderItems);
-    if (navigator.clipboard) {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
       navigator.clipboard.writeText(freshLink).catch(() => {});
     }
-    setInviteToastVisible(true);
-    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-    toastTimerRef.current = setTimeout(() => setInviteToastVisible(false), 4500);
+    showToast('link');
+  };
+
+  const handleNativeShare = async () => {
+    const freshLink = buildTableInviteLink(reservation, orderItems);
+    const freshParams = {
+      restaurantName: reservation.restaurantName,
+      neighborhood: reservation.neighborhood,
+      time: reservation.timeSlot,
+      benefit: reservation.bookingBenefit?.badge ?? '',
+      url: freshLink,
+      isBirthday: Boolean(reservation.isBirthdayReservation),
+      hostName: resolveInviteHostName(reservation),
+    };
+    const textWithoutUrl = buildTableInviteMessageWithoutUrl(freshParams);
+    const fullMessage = buildTableInviteMessage(freshParams);
+
+    if (typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
+      try {
+        await navigator.share({
+          title: 'Convite • iFood Comer Fora',
+          text: textWithoutUrl,
+          url: freshLink,
+        });
+        return;
+      } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          return;
+        }
+      }
+    }
+
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      navigator.clipboard.writeText(fullMessage).catch(() => {});
+    }
+    showToast('invite');
   };
 
   const handleDecrementGuest = () => {
@@ -321,30 +381,59 @@ export function TableInvitePanel({
           Vai com mais alguém? Toque no + acima para adicionar acompanhantes e gerar o link da mesa.
         </p>
       ) : (
-        <>
-          <div
-            className={`grid gap-2 ${
-              isHostSession ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
-            }`}
+        <div className="space-y-2">
+          {/* Primary Highlight Button: Enviar no WhatsApp */}
+          <a
+            href={whatsappUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            data-testid="whatsapp-share-btn"
+            className="w-full h-11 px-4 rounded-xl bg-[#25D366] hover:bg-[#1EBE5D] text-[#052E16] font-display font-bold text-xs sm:text-sm flex items-center justify-center gap-2 transition-colors shadow-xs whitespace-nowrap"
           >
+            <WhatsAppIcon className="w-4 h-4 shrink-0" />
+            <span>Enviar no WhatsApp</span>
+          </a>
+
+          {/* Secondary Compact Row: Compartilhar (Web Share API) + Copiar link (+ Host-only Abrir como convidado) */}
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              onClick={() => void handleNativeShare()}
+              data-testid="native-share-btn"
+              className="h-10 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#1A1A1A]/40 dark:hover:border-[#F4F4F5]/40 text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {toastKind === 'invite' ? (
+                <>
+                  <Check
+                    className="w-3.5 h-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="text-emerald-700 dark:text-emerald-400">
+                    Convite copiado!
+                  </span>
+                </>
+              ) : (
+                <>
+                  <Share2 className="w-3.5 h-3.5 text-[#EA1D2C] shrink-0" aria-hidden="true" />
+                  <span>Compartilhar</span>
+                </>
+              )}
+            </button>
+
             <button
               type="button"
               onClick={handleCopyInviteLink}
               data-testid="copy-table-link-btn"
-              className="h-11 px-3 rounded-xl border border-[#EA1D2C]/45 bg-white dark:bg-[#18181B] hover:border-[#EA1D2C] text-[#EA1D2C] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              className="h-10 px-3 rounded-xl border border-[#EA1D2C]/45 bg-white dark:bg-[#18181B] hover:border-[#EA1D2C] text-[#EA1D2C] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
             >
-              {inviteToastVisible ? (
-                <>
-                  <Check
-                    className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
-                    aria-hidden="true"
-                  />
-                  <span className="text-emerald-700 dark:text-emerald-400">Link copiado!</span>
-                </>
+              {toastKind === 'link' ? (
+                <span className="text-emerald-700 dark:text-emerald-400">
+                  Link copiado ✓
+                </span>
               ) : (
                 <>
-                  <Link2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-                  <span>Copiar link da mesa</span>
+                  <Link2 className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                  <span>Copiar link</span>
                 </>
               )}
             </button>
@@ -354,9 +443,9 @@ export function TableInvitePanel({
                 type="button"
                 onClick={onOpenAsGuest}
                 data-testid="open-as-guest-btn"
-                className="h-11 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#1A1A1A]/40 dark:hover:border-[#F4F4F5]/40 text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+                className="col-span-2 h-10 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#1A1A1A]/40 dark:hover:border-[#F4F4F5]/40 text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
               >
-                <UserPlus className="w-4 h-4 text-[#EA1D2C] shrink-0" aria-hidden="true" />
+                <UserPlus className="w-3.5 h-3.5 text-[#EA1D2C] shrink-0" aria-hidden="true" />
                 <span>Abrir como convidado</span>
               </button>
             )}
@@ -370,17 +459,19 @@ export function TableInvitePanel({
             {inviteLink}
           </p>
 
-          {inviteToastVisible && (
+          {toastKind && (
             <div
               role="status"
               aria-live="polite"
               data-testid="invite-link-toast"
               className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-xs text-emerald-800 dark:text-emerald-300 leading-relaxed"
             >
-              Link copiado! Mande no grupo do WhatsApp pra cada um pedir pelo seu celular.
+              {toastKind === 'invite'
+                ? 'Convite copiado! Cole no WhatsApp ou onde preferir para chamar o grupo.'
+                : 'Link copiado! Mande no grupo do WhatsApp pra cada um pedir pelo seu celular.'}
             </div>
           )}
-        </>
+        </div>
       )}
     </div>
   );

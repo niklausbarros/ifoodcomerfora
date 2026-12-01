@@ -53,9 +53,13 @@ import {
 import {
   benefitRequiresTwoOrMore,
   buildTableInviteLink,
+  buildTableInviteMessage,
+  buildWhatsAppShareUrl,
+  resolveInviteHostName,
 } from '../utils/tableInvite.ts';
 import { SommelierSheet } from './SommelierSheet.tsx';
 import { TableInvitePanel } from './TableInvitePanel.tsx';
+import { WhatsAppIcon } from './WhatsAppIcon.tsx';
 
 interface Act2InHallProps {
   reservation: Reservation;
@@ -154,6 +158,20 @@ export function Act2InHall({
   );
 
   const isCollaborative = tableGuests.length >= 2;
+  const inHallWhatsAppUrl = useMemo(() => {
+    const url = buildTableInviteLink(reservation, orderItems);
+    return buildWhatsAppShareUrl(
+      buildTableInviteMessage({
+        restaurantName: reservation.restaurantName,
+        neighborhood: reservation.neighborhood,
+        time: reservation.timeSlot,
+        benefit: reservation.bookingBenefit?.badge ?? '',
+        url,
+        isBirthday: Boolean(reservation.isBirthdayReservation),
+        hostName: resolveInviteHostName(reservation),
+      })
+    );
+  }, [reservation, orderItems]);
   const activeGuestIdxRaw = tableGuests.findIndex((g) => g.id === activeGuestId);
   const activeGuestIdx = activeGuestIdxRaw >= 0 ? activeGuestIdxRaw : 0;
   const activeGuest = tableGuests[activeGuestIdx] ?? tableGuests[0];
@@ -827,15 +845,32 @@ export function Act2InHall({
                   {reservation.code}
                 </span>
               </div>
-              <button
-                type="button"
-                onClick={() => setShowInviteModal(true)}
-                data-testid="open-in-hall-invite-btn"
-                className="h-8 px-2.5 rounded-lg border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C] text-[11px] font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
-              >
-                <UserPlus className="w-3 h-3 text-[#EA1D2C]" aria-hidden="true" />
-                <span>Convidar amigos</span>
-              </button>
+              <div className="inline-flex items-center justify-end gap-1.5">
+                {isCollaborative && (
+                  <a
+                    href={inHallWhatsAppUrl}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    data-testid="in-hall-whatsapp-btn"
+                    title="Enviar convite da mesa no WhatsApp"
+                    aria-label="Enviar convite da mesa no WhatsApp"
+                    className="h-8 w-8 rounded-lg bg-[#25D366] hover:bg-[#1EBE5D] text-[#052E16] inline-flex items-center justify-center transition-colors shrink-0 shadow-xs"
+                  >
+                    <WhatsAppIcon className="w-4 h-4" />
+                  </a>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowInviteModal(true)}
+                  data-testid="open-in-hall-invite-btn"
+                  aria-label="Convidar amigos para a mesa"
+                  className="h-8 px-2.5 rounded-lg border border-[#E8E6E1] dark:border-[#27272A] bg-[#FAF9F6] dark:bg-[#0D0D0F] hover:border-[#EA1D2C] text-[11px] font-semibold text-[#1A1A1A] dark:text-[#F4F4F5] hover:text-[#EA1D2C] inline-flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <UserPlus className="w-3 h-3 text-[#EA1D2C]" aria-hidden="true" />
+                  <span className="sm:hidden">Convidar</span>
+                  <span className="hidden sm:inline">Convidar amigos</span>
+                </button>
+              </div>
             </div>
           </div>
 
