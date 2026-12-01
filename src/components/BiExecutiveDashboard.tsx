@@ -589,16 +589,9 @@ export function BiExecutiveDashboard({
               </p>
               <p
                 data-testid="bi-kpi-gmv-support"
-                className="text-xs text-[#6B7280] dark:text-[#A1A1AA] tabular-nums leading-snug"
+                className="text-xs text-[#6B7280] dark:text-[#A1A1AA] leading-snug"
               >
-                Cortesias:{' '}
-                <strong className="font-semibold text-amber-800 dark:text-amber-300">
-                  {formatBRL(analytics.kpis.totalBirthdayCourtesiesAmount)}
-                </strong>{' '}
-                • Em aberto:{' '}
-                <strong className="font-semibold text-[#1A1A1A] dark:text-[#F4F4F5]">
-                  {formatBRL(analytics.kpis.openPendingAmount)}
-                </strong>
+                Total líquido recebido (Pix + Cartão)
               </p>
             </article>
 

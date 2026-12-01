@@ -623,6 +623,23 @@ export function resolveEffectiveGuestCount(
 }
 
 /**
+ * Resolves the initial party size shown in the reservation modal:
+ * - Defaults strictly to 1 (solo) whenever no count, companion name, or group/couple cue was detected.
+ * - Uses max(initialGuests, 1 + companions.length) when companions/count were extracted.
+ */
+export function resolveInitialReservationGuests(
+  initialGuests?: number | null,
+  companions: ExtractedCompanion[] = []
+): number {
+  const fromCompanions = companions.length > 0 ? 1 + companions.length : null;
+  const resolved =
+    initialGuests && fromCompanions
+      ? Math.max(initialGuests, fromCompanions)
+      : initialGuests ?? fromCompanions ?? 1;
+  return Math.max(1, Math.min(10, Math.round(resolved) || 1));
+}
+
+/**
  * Smart budget parser that differentiates per-person budgets vs. group-total budgets:
  * - "até R$ 50 por pessoa" / "almoço barato até R$ 50" -> perPersonMax = 50 (mode: 'per_person')
  * - "até R$ 200 no total para 4 pessoas" -> perPersonMax = 50 (mode: 'group_total')

@@ -21,6 +21,7 @@ import type {
   Restaurant,
   SeatingArea,
 } from '../types/journey.ts';
+import { resolveInitialReservationGuests } from '../utils/companionExtractor.ts';
 import {
   getDefaultTimeForPeriod,
   MEAL_PERIOD_LABELS,
@@ -33,6 +34,7 @@ import {
   MAX_GUESTS_PER_TABLE,
 } from '../utils/metrics.ts';
 import {
+  benefitRequiresTwoOrMore,
   getBookingBenefitForRestaurant,
   getUpcomingReservationDays,
   SEATING_AREAS,
@@ -91,16 +93,9 @@ export function ReservationModal({
       : null
   );
 
-  const inferredFromCompanions =
-    extractedCompanions.length > 0 ? 1 + extractedCompanions.length : null;
-  const resolvedInitialGuests =
-    initialGuests && inferredFromCompanions
-      ? Math.max(initialGuests, inferredFromCompanions)
-      : initialGuests ?? inferredFromCompanions ?? 2;
-
-  const clampedInitialGuests = Math.max(
-    1,
-    Math.min(MAX_GUESTS_PER_TABLE, resolvedInitialGuests)
+  const clampedInitialGuests = resolveInitialReservationGuests(
+    initialGuests,
+    extractedCompanions
   );
 
   const [step, setStep] = useState<SheetStep>('summary');
@@ -385,10 +380,20 @@ export function ReservationModal({
                   )}
                 </div>
                 <div className="min-w-0 flex-1 space-y-1">
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
-                    <Gift className="w-3 h-3 shrink-0" aria-hidden="true" />
-                    <span>{benefit.badge}</span>
-                  </span>
+                  <div className="flex items-center flex-wrap gap-1.5">
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 text-[11px] font-bold">
+                      <Gift className="w-3 h-3 shrink-0" aria-hidden="true" />
+                      <span>{benefit.badge}</span>
+                    </span>
+                    {guests === 1 && benefitRequiresTwoOrMore(benefit.rule) && (
+                      <span
+                        data-testid="benefit-two-plus-tag"
+                        className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/70 text-[10px] font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap"
+                      >
+                        Válido para 2+ pessoas
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-[#1A1A1A] dark:text-[#E4E4E7] leading-relaxed">
                     {benefit.rule}
                   </p>

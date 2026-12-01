@@ -217,6 +217,18 @@ export function getBookingBenefitForRestaurant(
   );
 }
 
+/**
+ * Detects whether a booking benefit's rule requires 2+ dishes/people
+ * (e.g., "na compra de 2 pratos principais") so solo (1-person) bookings
+ * can display a discreet "Válido para 2+ pessoas" tag without blocking the flow.
+ */
+export function benefitRequiresTwoOrMore(rule?: string | null): boolean {
+  if (!rule) return false;
+  return /\b2\s+(?:pratos|cortes|burgers|bowls|pedidos|petiscos|por[cç][oõ]es|entradas|pessoas)\b|\b2\+\s*pessoas\b/i.test(
+    rule
+  );
+}
+
 const VALID_RESTRICTIONS = new Set<DietaryRestriction>([
   'Sem glúten',
   'Sem lactose',

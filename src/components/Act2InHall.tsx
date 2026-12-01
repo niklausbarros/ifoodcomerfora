@@ -50,7 +50,10 @@ import {
   getGuestDisplayLabel,
   getPaymentMethodLabel,
 } from '../utils/metrics.ts';
-import { buildTableInviteLink } from '../utils/tableInvite.ts';
+import {
+  benefitRequiresTwoOrMore,
+  buildTableInviteLink,
+} from '../utils/tableInvite.ts';
 import { SommelierSheet } from './SommelierSheet.tsx';
 import { TableInvitePanel } from './TableInvitePanel.tsx';
 
@@ -840,13 +843,24 @@ export function Act2InHall({
           {reservation.bookingBenefit && (
             <div
               data-testid="in-hall-booking-benefit"
-              className="flex items-center gap-2 px-3 py-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/50 text-[11px] text-emerald-800 dark:text-emerald-300"
+              className="flex items-center justify-between gap-2 flex-wrap px-3 py-2 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200/80 dark:border-emerald-900/50 text-[11px] text-emerald-800 dark:text-emerald-300"
             >
-              <Gift className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
-              <span className="truncate">
-                <strong>{reservation.bookingBenefit.badge}</strong> garantido pela sua
-                reserva
+              <span className="flex items-center gap-2 min-w-0">
+                <Gift className="w-3.5 h-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" aria-hidden="true" />
+                <span className="truncate">
+                  <strong>{reservation.bookingBenefit.badge}</strong> garantido pela sua
+                  reserva
+                </span>
               </span>
+              {reservation.tableGuests.length === 1 &&
+                benefitRequiresTwoOrMore(reservation.bookingBenefit.rule) && (
+                  <span
+                    data-testid="in-hall-benefit-two-plus-tag"
+                    className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/70 text-[10px] font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap shrink-0"
+                  >
+                    Válido para 2+ pessoas
+                  </span>
+                )}
             </div>
           )}
 
@@ -1444,62 +1458,61 @@ export function Act2InHall({
             </div>
           )}
 
-          <div className="p-3.5 flex items-center justify-between gap-3">
+          <div className="p-3 sm:p-3.5 flex items-center justify-between gap-2.5 sm:gap-3">
             <div className="min-w-0 flex-1">
               {isCollaborative ? (
                 <>
                   <p
                     data-testid="active-guest-share"
-                    className="font-display text-base sm:text-lg font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight"
+                    className="font-display text-[15px] sm:text-base font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-snug"
                   >
                     Sua parte: {formatBRL(activeGuestSplit?.totalShare ?? 0)}
                   </p>
-                  <div className="flex items-center gap-1.5 flex-wrap mt-1 text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1 mt-0.5 text-[11px] text-[#6B7280] dark:text-[#A1A1AA] tabular-nums">
                     <span data-testid="comanda-total" className="whitespace-nowrap">
                       Total da mesa:{' '}
                       <strong className="font-semibold text-[#1A1A1A] dark:text-[#E4E4E7]">
                         {formatBRL(split.tableTotal)}
                       </strong>
                     </span>
-                    <span aria-hidden="true" className="opacity-50">
-                      ·
-                    </span>
-                    <span
-                      data-testid="comanda-item-count"
-                      className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[10px] font-bold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums whitespace-nowrap"
-                    >
-                      {metrics.totalItems}{' '}
-                      {metrics.totalItems === 1 ? 'item' : 'itens'}
-                    </span>
-                    {orderItems.length > 0 && (
-                      <>
-                        <span aria-hidden="true" className="opacity-50">
-                          ·
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => setShowComandaDrawer((prev) => !prev)}
-                          data-testid="toggle-comanda-drawer"
-                          className="text-[11px] font-semibold text-[#EA1D2C] inline-flex items-center gap-0.5 whitespace-nowrap cursor-pointer hover:underline"
-                        >
-                          <span>
-                            {showComandaDrawer ? 'Ocultar' : 'Ver itens'}
+                    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+                      <span
+                        data-testid="comanda-item-count"
+                        className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-[#FAF9F6] dark:bg-[#0D0D0F] border border-[#E8E6E1] dark:border-[#27272A] text-[10px] font-bold text-[#6B7280] dark:text-[#A1A1AA] tabular-nums whitespace-nowrap"
+                      >
+                        {metrics.totalItems}{' '}
+                        {metrics.totalItems === 1 ? 'item' : 'itens'}
+                      </span>
+                      {orderItems.length > 0 && (
+                        <>
+                          <span aria-hidden="true" className="opacity-50">
+                            ·
                           </span>
-                          {showComandaDrawer ? (
-                            <ChevronDown className="w-3 h-3" aria-hidden="true" />
-                          ) : (
-                            <ChevronUp className="w-3 h-3" aria-hidden="true" />
-                          )}
-                        </button>
-                      </>
-                    )}
+                          <button
+                            type="button"
+                            onClick={() => setShowComandaDrawer((prev) => !prev)}
+                            data-testid="toggle-comanda-drawer"
+                            className="text-[11px] font-semibold text-[#EA1D2C] inline-flex items-center gap-0.5 whitespace-nowrap cursor-pointer hover:underline"
+                          >
+                            <span>
+                              {showComandaDrawer ? 'Ocultar' : 'Ver itens'}
+                            </span>
+                            {showComandaDrawer ? (
+                              <ChevronDown className="w-3 h-3" aria-hidden="true" />
+                            ) : (
+                              <ChevronUp className="w-3 h-3" aria-hidden="true" />
+                            )}
+                          </button>
+                        </>
+                      )}
+                    </span>
                   </div>
                 </>
               ) : (
                 <>
                   <p
                     data-testid="comanda-total"
-                    className="font-display text-base sm:text-lg font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-tight"
+                    className="font-display text-[15px] sm:text-base font-extrabold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums leading-snug"
                   >
                     Seu pedido: {formatBRL(metrics.finalTicket)}
                   </p>
@@ -1529,7 +1542,7 @@ export function Act2InHall({
                   ? onProceedToCheckout
                   : () => void handleConfirmSendOrder()
               }
-              className={`h-12 px-4 rounded-xl text-white font-display font-semibold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
+              className={`h-12 px-3 sm:px-4 rounded-xl text-white font-display font-semibold text-xs sm:text-sm inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-45 disabled:cursor-not-allowed ${
                 isMenuLockedForMe
                   ? 'bg-emerald-600 hover:bg-emerald-700'
                   : 'bg-[#EA1D2C] hover:bg-[#C81522]'

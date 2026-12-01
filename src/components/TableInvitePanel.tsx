@@ -61,6 +61,10 @@ export function TableInvitePanel({
 
   const tableGuests = reservation.tableGuests ?? [];
   const guestCount = tableGuests.length;
+  const isSoloTable = guestCount <= 1;
+  const visibleGuests = isSoloTable
+    ? tableGuests.filter((g) => g.isHost).slice(0, 1)
+    : tableGuests;
   const inviteLink = buildTableInviteLink(reservation, orderItems);
 
   const handleCopyInviteLink = () => {
@@ -119,7 +123,7 @@ export function TableInvitePanel({
             aria-live="polite"
             className="text-xs font-bold text-[#1A1A1A] dark:text-[#F4F4F5] tabular-nums text-center"
           >
-            {guestCount} {guestCount === 1 ? 'pessoa' : 'pessoas'}{' '}
+            {isSoloTable ? '1 pessoa (solo)' : `${guestCount} pessoas`}{' '}
             <span className="font-normal text-[#6B7280] dark:text-[#A1A1AA]">
               (máx. {MAX_GUESTS_PER_TABLE})
             </span>
@@ -165,7 +169,7 @@ export function TableInvitePanel({
           guestCount >= 6 ? 'max-h-52 overflow-y-auto pr-1' : ''
         }`}
       >
-        {tableGuests.map((guest, index) => {
+        {visibleGuests.map((guest, index) => {
           const permissions = canModifyGuestInInviteModal(
             guest,
             lockedGuestId,
@@ -308,64 +312,75 @@ export function TableInvitePanel({
         })}
       </ul>
 
-      {/* Action Buttons: Copy Real ?mesa= Link (+ Host-only Open as Guest) */}
-      <div
-        className={`grid gap-2 ${
-          isHostSession ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
-        }`}
-      >
-        <button
-          type="button"
-          onClick={handleCopyInviteLink}
-          data-testid="copy-table-link-btn"
-          className="h-11 px-3 rounded-xl border border-[#EA1D2C]/45 bg-white dark:bg-[#18181B] hover:border-[#EA1D2C] text-[#EA1D2C] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+      {/* Action Buttons: Hidden for Solo (1 pessoa), shown for 2+ pessoas */}
+      {isSoloTable ? (
+        <p
+          data-testid="solo-invite-hint"
+          className="text-[11px] text-[#6B7280] dark:text-[#A1A1AA] text-center leading-snug px-1"
         >
-          {inviteToastVisible ? (
-            <>
-              <Check
-                className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
-                aria-hidden="true"
-              />
-              <span className="text-emerald-700 dark:text-emerald-400">Link copiado!</span>
-            </>
-          ) : (
-            <>
-              <Link2 className="w-4 h-4 shrink-0" aria-hidden="true" />
-              <span>Copiar link da mesa</span>
-            </>
-          )}
-        </button>
-
-        {isHostSession && (
-          <button
-            type="button"
-            onClick={onOpenAsGuest}
-            data-testid="open-as-guest-btn"
-            className="h-11 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#1A1A1A]/40 dark:hover:border-[#F4F4F5]/40 text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+          Vai com mais alguém? Toque no + acima para adicionar acompanhantes e gerar o link da mesa.
+        </p>
+      ) : (
+        <>
+          <div
+            className={`grid gap-2 ${
+              isHostSession ? 'grid-cols-1 sm:grid-cols-2' : 'grid-cols-1'
+            }`}
           >
-            <UserPlus className="w-4 h-4 text-[#EA1D2C] shrink-0" aria-hidden="true" />
-            <span>Abrir como convidado</span>
-          </button>
-        )}
-      </div>
+            <button
+              type="button"
+              onClick={handleCopyInviteLink}
+              data-testid="copy-table-link-btn"
+              className="h-11 px-3 rounded-xl border border-[#EA1D2C]/45 bg-white dark:bg-[#18181B] hover:border-[#EA1D2C] text-[#EA1D2C] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+            >
+              {inviteToastVisible ? (
+                <>
+                  <Check
+                    className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <span className="text-emerald-700 dark:text-emerald-400">Link copiado!</span>
+                </>
+              ) : (
+                <>
+                  <Link2 className="w-4 h-4 shrink-0" aria-hidden="true" />
+                  <span>Copiar link da mesa</span>
+                </>
+              )}
+            </button>
 
-      <p
-        data-testid="invite-link-preview"
-        className="text-[10px] text-[#6B7280] dark:text-[#A1A1AA] truncate text-center"
-        title={inviteLink}
-      >
-        {inviteLink}
-      </p>
+            {isHostSession && (
+              <button
+                type="button"
+                onClick={onOpenAsGuest}
+                data-testid="open-as-guest-btn"
+                className="h-11 px-3 rounded-xl border border-[#E8E6E1] dark:border-[#27272A] bg-white dark:bg-[#18181B] hover:border-[#1A1A1A]/40 dark:hover:border-[#F4F4F5]/40 text-[#1A1A1A] dark:text-[#F4F4F5] font-display font-semibold text-xs flex items-center justify-center gap-1.5 transition-colors cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus className="w-4 h-4 text-[#EA1D2C] shrink-0" aria-hidden="true" />
+                <span>Abrir como convidado</span>
+              </button>
+            )}
+          </div>
 
-      {inviteToastVisible && (
-        <div
-          role="status"
-          aria-live="polite"
-          data-testid="invite-link-toast"
-          className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-xs text-emerald-800 dark:text-emerald-300 leading-relaxed"
-        >
-          Link copiado! Mande no grupo do WhatsApp pra cada um pedir pelo seu celular.
-        </div>
+          <p
+            data-testid="invite-link-preview"
+            className="text-[10px] text-[#6B7280] dark:text-[#A1A1AA] truncate text-center"
+            title={inviteLink}
+          >
+            {inviteLink}
+          </p>
+
+          {inviteToastVisible && (
+            <div
+              role="status"
+              aria-live="polite"
+              data-testid="invite-link-toast"
+              className="p-3 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-900/60 text-xs text-emerald-800 dark:text-emerald-300 leading-relaxed"
+            >
+              Link copiado! Mande no grupo do WhatsApp pra cada um pedir pelo seu celular.
+            </div>
+          )}
+        </>
       )}
     </div>
   );

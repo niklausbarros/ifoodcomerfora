@@ -738,14 +738,19 @@ export function formatDistanceBadge(
 }
 
 /**
- * Extracts requested party size from natural Portuguese queries
- * (e.g., "para 4 pessoas", "pra 6", "mesa pra 3", "casal" -> 2, "a dois" -> 2).
+ * Extracts requested party size from natural Portuguese queries:
+ * - Explicit numbers ("para 4 pessoas", "pra 6", "aniversário 8 pessoas") -> exact number
+ * - Solo cues ("sozinho", "individual", "pra um") -> 1
+ * - Couple cues ("jantar romântico", "date", "casal", "a dois") -> 2
+ * - Birthday cues ("aniversário", "niver") without explicit number -> 8
+ * - Group cues ("com amigos", "happy hour da equipe", "galera", "turma") -> 4
+ * - Neutral queries without party context ("almoço até 40 reais", "pizza em Pinheiros") -> null (defaults to 1)
  */
 export function extractGuestCountFromQuery(query: string): number | null {
   const normalized = normalizeGeoText(query);
   if (!normalized) return null;
 
-  // Explicit numeric patterns: "para 4 pessoas", "pra 6", "mesa para 3", "p/ 5", "4 pessoas", "somos 4"
+  // 1. Explicit numeric patterns: "para 4 pessoas", "pra 6", "mesa para 3", "p/ 5", "4 pessoas", "somos 4"
   const numericPatterns = [
     /(?:para|pra|mesa para|mesa pra|p)\s+(\d{1,2})(?:\s+(?:pessoas|pessoa|amigos|lugares|adultos))?(?:\b|$)/,
     /(\d{1,2})\s+(?:pessoas|pessoa|lugares|amigos|adultos)(?:\b|$)/,
@@ -762,13 +767,16 @@ export function extractGuestCountFromQuery(query: string): number | null {
     }
   }
 
-  // Written Portuguese numbers / couple expressions
-  if (/\b(?:casal|a dois|romantico|date|namorad[oa]|espos[oa]|marido)\b/.test(normalized)) {
-    return 2;
-  }
-  if (/\b(?:sozinho|sozinha|individual|pra um|para um)\b/.test(normalized)) {
+  // 2. Explicit solo expressions
+  if (
+    /\b(?:sozinho|sozinha|individual|pra um|para um|so para mim|so pra mim|apenas para mim|apenas pra mim)\b/.test(
+      normalized
+    )
+  ) {
     return 1;
   }
+
+  // 3. Explicit written Portuguese numbers
   if (/\b(?:para dois|pra dois|duas pessoas|para duas|pra duas)\b/.test(normalized)) {
     return 2;
   }
@@ -783,6 +791,41 @@ export function extractGuestCountFromQuery(query: string): number | null {
   }
   if (/\b(?:para seis|pra seis|seis pessoas)\b/.test(normalized)) {
     return 6;
+  }
+  if (/\b(?:para sete|pra sete|sete pessoas)\b/.test(normalized)) {
+    return 7;
+  }
+  if (/\b(?:para oito|pra oito|oito pessoas)\b/.test(normalized)) {
+    return 8;
+  }
+  if (/\b(?:para nove|pra nove|nove pessoas)\b/.test(normalized)) {
+    return 9;
+  }
+  if (/\b(?:para dez|pra dez|dez pessoas)\b/.test(normalized)) {
+    return 10;
+  }
+
+  // 4. Couple / romantic intent -> 2
+  if (
+    /\b(?:casal|a dois|romantico|romantica|date|namorad[oa]|espos[oa]|marido|noiv[oa])\b/.test(
+      normalized
+    )
+  ) {
+    return 2;
+  }
+
+  // 5. Birthday intent without explicit count -> 8 (aligned with "Mesa de 8 = Aniversariante Grátis")
+  if (/\b(?:aniversario|niver)\b/.test(normalized)) {
+    return 8;
+  }
+
+  // 6. Explicit group intent ("com amigos", "happy hour da equipe", "galera", "turma", "colegas") -> 4
+  if (
+    /\b(?:com\s+(?:os\s+|as\s+|meus\s+|minhas\s+|uns\s+|umas\s+)?amig[oa]s|grupo\s+de\s+amig[oa]s|da\s+equipe|com\s+a\s+equipe|do\s+time|com\s+o\s+time|com\s+(?:a\s+)?galera|com\s+(?:a\s+)?turma|com\s+(?:os\s+|as\s+)?colegas|happy\s+hour\s+(?:da|do|com)\s+(?:equipe|time|pessoal|trabalho|escritorio|firma|galera|turma|amig[oa]s))\b/.test(
+      normalized
+    )
+  ) {
+    return 4;
   }
 
   return null;

@@ -49,6 +49,7 @@ import {
   DEFAULT_BIRTHDAY_MAX_CAP,
   detectBirthdayIntent,
 } from '../utils/metrics.ts';
+import { benefitRequiresTwoOrMore } from '../utils/tableInvite.ts';
 import { LocationSelectorModal } from './LocationSelectorModal.tsx';
 import {
   ReservationModal,
@@ -246,10 +247,21 @@ export function Act1Discovery({
                   data-testid="confirmed-booking-benefit"
                   className="p-3 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-900/50 space-y-1"
                 >
-                  <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
-                    <Gift className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
-                    <span>Benefício garantido: {reservation.bookingBenefit.badge}</span>
-                  </p>
+                  <div className="flex items-center flex-wrap gap-1.5">
+                    <p className="text-xs font-bold text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5">
+                      <Gift className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                      <span>Benefício garantido: {reservation.bookingBenefit.badge}</span>
+                    </p>
+                    {reservation.tableGuests.length === 1 &&
+                      benefitRequiresTwoOrMore(reservation.bookingBenefit.rule) && (
+                        <span
+                          data-testid="confirmed-benefit-two-plus-tag"
+                          className="inline-flex items-center px-2 py-0.5 rounded-md bg-amber-50 dark:bg-amber-950/50 border border-amber-200/80 dark:border-amber-800/70 text-[10px] font-semibold text-amber-800 dark:text-amber-300 whitespace-nowrap"
+                        >
+                          Válido para 2+ pessoas
+                        </span>
+                      )}
+                  </div>
                   <p className="text-[11px] text-emerald-900/80 dark:text-emerald-200/80 leading-relaxed">
                     {reservation.bookingBenefit.rule}
                   </p>

@@ -77,6 +77,7 @@ import {
 import {
   buildTableInviteLink,
   decodeTableInvite,
+  benefitRequiresTwoOrMore,
   encodeTableInvite,
   getBookingBenefitForRestaurant,
   getUpcomingReservationDays,
@@ -104,6 +105,7 @@ import {
   extractCompanionsFromQuery,
   mergeExtractedCompanions,
   resolveEffectiveGuestCount,
+  resolveInitialReservationGuests,
   sanitizeExtractedCompanions,
 } from './companionExtractor.ts';
 import {
@@ -3789,4 +3791,158 @@ test('30. Premature table-closure fix, strict 8/8 birthday anti-fraud lock, shar
   assert.equal(biFull.rows[0].statusBadge, '🟢 Quitado 100%');
   assert.equal(biFull.rows[0].birthdayDiscountAmount, 90);
 });
+
+test('31. Smart default partySize=1 (Mesa Solo), explicit couple/group/birthday inference, zero ghost guests in Firebase & 2+ benefit tag', () => {
+  // 1. Neutral searches (no count, no friend names, no couple/group) -> extractedGuests null -> defaults strictly to 1
+  for (const neutralQuery of [
+    'almoço até 40 reais',
+    'pizza em Pinheiros',
+    'jantar rápido na Paulista',
+  ]) {
+    assert.equal(
+      extractGuestCountFromQuery(neutralQuery),
+      null,
+      `Neutral query should not force 2+: "${neutralQuery}"`
+    );
+    const companions = extractCompanionsFromQuery(neutralQuery);
+    assert.equal(companions.length, 0);
+    assert.equal(resolveInitialReservationGuests(null, companions), 1);
+  }
+
+  // 2. Explicit solo query -> 1
+  assert.equal(extractGuestCountFromQuery('jantar sozinho na Vila Madalena'), 1);
+  assert.equal(resolveInitialReservationGuests(1, []), 1);
+
+  // 3. Couple cues -> 2
+  assert.equal(extractGuestCountFromQuery('jantar romântico nos Jardins'), 2);
+  assert.equal(extractGuestCountFromQuery('date especial na Paulista'), 2);
+  assert.equal(extractGuestCountFromQuery('jantar de casal em Pinheiros'), 2);
+
+  // 4. Group cues -> 4
+  assert.equal(extractGuestCountFromQuery('chopp com amigos na Vila Madalena'), 4);
+  assert.equal(extractGuestCountFromQuery('happy hour da equipe na Faria Lima'), 4);
+
+  // 5. Birthday cues without explicit number -> 8; with explicit number -> exact number
+  assert.equal(extractGuestCountFromQuery('comemorar aniversário na Paulista'), 8);
+  assert.equal(extractGuestCountFromQuery('aniversário para 6 pessoas na Paulista'), 6);
+  assert.equal(extractGuestCountFromQuery('aniversário 8 pessoas no Itaim'), 8);
+  assert.equal(extractGuestCountFromQuery('mesa para 4 na Barra Funda'), 4);
+
+  // 6. Named companions -> 1 + companions.length
+  const emanuel = extractCompanionsFromQuery('quero levar o Emanuel jantar');
+  assert.equal(resolveInitialReservationGuests(null, emanuel), 2);
+  const ana = extractCompanionsFromQuery('eu e a Ana almoçar em Pinheiros');
+  assert.equal(resolveInitialReservationGuests(null, ana), 2);
+
+  // 7. Manual choice of 1 guest produces ZERO ghost guests in local state & Firebase RTDB
+  const soloGuests = buildInitialTableGuests(1, ['Sem glúten'], emanuel);
+  assert.equal(soloGuests.length, 1);
+  assert.equal(soloGuests[0].id, 'host');
+  assert.equal(soloGuests[0].isHost, true);
+
+  const rest = RESTAURANTS[0];
+  const soloRes = {
+    code: 'IFD-9401',
+    restaurantId: rest.id,
+    restaurantName: rest.name,
+    neighborhood: rest.neighborhood,
+    cuisine: rest.cuisine,
+    dateIso: '2026-11-30',
+    dateLabel: '30/11',
+    timeSlot: '20:00',
+    mealPeriod: 'jantar' as const,
+    guests: 1,
+    seatingArea: 'Principal' as const,
+    specialNote: '',
+    bookingBenefit: getBookingBenefitForRestaurant(rest, 'jantar'),
+    restrictions: ['Sem glúten' as const],
+    tableGuests: soloGuests,
+    createdAt: '2026-11-30T20:00:00.000Z',
+  };
+  const soloMenu = getMenuByRestaurantId(rest.id);
+  const soloItems = [
+    {
+      menuItemId: soloMenu[0].id,
+      name: soloMenu[0].name,
+      category: soloMenu[0].category,
+      price: 85,
+      quantity: 1,
+      viaUpsellIA: false,
+      orderedByGuestId: 'host',
+      orderedByName: 'Você',
+      sharedWithTable: false,
+    },
+  ];
+  const soloPayments = [
+    {
+      id: 'pay-solo-1',
+      payerGuestId: 'host',
+      payerName: 'Você',
+      scope: 'solo' as const,
+      method: 'pix' as const,
+      amount: 85,
+      paidAt: '2026-11-30T21:00:00.000Z',
+      coveredGuestIds: ['host'],
+    },
+  ];
+
+  const payload = buildCloudTablePayload(soloRes, soloItems, [], soloPayments);
+  assert.deepEqual(Object.keys(payload.guestsMap), ['host']);
+
+  const parsedSolo = parseCloudTablePayload(payload)!;
+  assert.equal(parsedSolo.guests.length, 1);
+  assert.equal(parsedSolo.reservation.guests, 1);
+
+  // Act 3 checkout coherence enters solo_direct automatically
+  const split = calculateTableSplit(soloItems, parsedSolo.guests);
+  const payStatus = computeTablePaymentStatus([], parsedSolo.guests, split);
+  const transparency = computeTableTransparencyAndBirthdayCheckout({
+    tableGuests: parsedSolo.guests,
+    split,
+    paymentStatus: payStatus,
+    birthdaySummary: calculateBirthdayBenefitSummary({
+      isBirthdayReservation: false,
+      restaurantBirthdayEligible: false,
+      tableGuests: parsedSolo.guests,
+      split,
+    }),
+    activeGuestId: 'host',
+  });
+  const coh = computeAct3PaymentCoherence({
+    lockedGuestId: 'host',
+    tableGuests: parsedSolo.guests,
+    split,
+    paymentStatus: payStatus,
+    transparency,
+    birthdaySummary: calculateBirthdayBenefitSummary({
+      isBirthdayReservation: false,
+      restaurantBirthdayEligible: false,
+      tableGuests: parsedSolo.guests,
+      split,
+    }),
+  });
+  assert.equal(coh.uiMode, 'solo_direct');
+
+  // BI classifies strictly as Mesa Solo with 0 organic guests pulled
+  const biSolo = computeBiAnalytics([parsedSolo], []);
+  assert.equal(biSolo.kpis.totalOrganicGuestsPulled, 0);
+  assert.equal(biSolo.kpis.plgAvgParticipantsPerTable, 1);
+  assert.equal(biSolo.kpis.gmvNetPaid, 85);
+  assert.equal(biSolo.tableRows[0].closingTypeLabel, 'Mesa Solo');
+
+  // 8. Benefit 2+ detection flags 2-dish benefits cleanly without false-positives on arrival starters
+  assert.equal(
+    benefitRequiresTwoOrMore(
+      'Sua reserva garante 1 sobremesa do chef na compra de 2 pratos principais — Válido no jantar.'
+    ),
+    true
+  );
+  assert.equal(
+    benefitRequiresTwoOrMore(
+      'Sua reserva garante 1 corniccione artesanal do forno a lenha na chegada — Válido no jantar.'
+    ),
+    false
+  );
+});
+
 
